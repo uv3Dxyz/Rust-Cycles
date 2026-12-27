@@ -6,7 +6,7 @@ use std::{collections::HashMap, f32::consts::PI, path::Path, sync::Arc};
 mod curves;
 mod displacement;
 mod mesh;
-pub(crate) use mesh::refine;
+pub(crate) use mesh::{Subdivision, refine};
 
 #[derive(Clone, Default)]
 struct State {

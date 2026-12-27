@@ -44,7 +44,7 @@ fn fixture(large: bool, big: bool, ptr: usize) -> Vec<u8> {
         ("Camera", 8, &[("float", "lens"), ("float", "sensor_x")]),
         (
             "Mesh",
-            16 + 4 * ptr,
+            16 + 5 * ptr,
             &[
                 ("int", "totvert"),
                 ("int", "totpoly"),
@@ -54,11 +54,23 @@ fn fixture(large: bool, big: bool, ptr: usize) -> Vec<u8> {
                 ("MPoly", "*mpoly"),
                 ("int", "totcol"),
                 ("Material", "**mat"),
+                ("AttributeStorage", "attribute_storage"),
             ],
         ),
         ("MVert", 12, &[("float", "co[3]")]),
         ("MLoop", 4, &[("int", "v")]),
         ("MPoly", 8, &[("int", "loopstart"), ("int", "totloop")]),
+        ("AttributeStorage", ptr, &[("Attribute", "*dna_attributes")]),
+        (
+            "Attribute",
+            20 + ptr,
+            &[
+                ("char", "name[16]"),
+                ("int", "domain"),
+                ("AttributeSingle", "*data"),
+            ],
+        ),
+        ("AttributeSingle", ptr, &[("Raw", "*data")]),
         (
             "Material",
             16 + ptr,
@@ -170,7 +182,7 @@ fn fixture(large: bool, big: bool, ptr: usize) -> Vec<u8> {
             "Mesh",
             i + 1,
             1,
-            [u(3), u(1), u(3), p(10), p(11), p(12), u(1), p(13)].concat(),
+            [u(3), u(1), u(3), p(10), p(11), p(12), u(1), p(13), p(0)].concat(),
         );
         let points = [x - 0.4, -0.6, 0., x + 0.4, -0.6, 0., x, 0.6, 0.];
         block(
@@ -184,6 +196,41 @@ fn fixture(large: bool, big: bool, ptr: usize) -> Vec<u8> {
         block(b"DATA", "MPoly", 12, 1, [u(0), u(3)].concat());
         block(b"DATA", "Raw", 13, 1, p(20));
     }
+    // Two perpendicular triangles, both flat shaded by a single face attribute.
+    block(
+        b"ME\0\0",
+        "Mesh",
+        30,
+        1,
+        [u(4), u(2), u(6), p(31), p(32), p(33), u(0), p(0), p(34)].concat(),
+    );
+    block(
+        b"DATA",
+        "MVert",
+        31,
+        4,
+        [0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1.]
+            .into_iter()
+            .flat_map(f)
+            .collect(),
+    );
+    block(
+        b"DATA",
+        "MLoop",
+        32,
+        6,
+        [0, 1, 2, 1, 0, 3].into_iter().flat_map(u).collect(),
+    );
+    block(b"DATA", "MPoly", 33, 2, [u(0), u(3), u(3), u(3)].concat());
+    block(
+        b"DATA",
+        "Attribute",
+        34,
+        1,
+        [id("sharp_face"), u(2), p(35)].concat(),
+    );
+    block(b"DATA", "AttributeSingle", 35, 1, p(36));
+    block(b"DATA", "Raw", 36, 1, vec![1]);
     block(
         b"MA\0\0",
         "Material",
@@ -235,6 +282,18 @@ fn fixture(large: bool, big: bool, ptr: usize) -> Vec<u8> {
     block(b"DNA1", "Raw", 0, 1, dna);
     block(b"ENDB", "Raw", 0, 0, vec![]);
     bytes
+}
+#[test]
+fn shared_sharp_face_applies_to_the_whole_domain() {
+    let doc = Document::parse(fixture(true, false, 8)).unwrap();
+    let mesh = doc
+        .records(b"ME")
+        .find(|m| m.int("totpoly") == Some(2))
+        .unwrap();
+    let parts = mesh::read(mesh, &[]).unwrap();
+    let tris = &parts[0].1.mesh.as_ref().unwrap().tris;
+    assert_eq!(tris.len(), 2);
+    assert!(tris.iter().all(|t| t.v.iter().all(|v| v.normal == ZERO)));
 }
 #[test]
 fn legacy_foreign_and_extended_headers_preserve_owner_local_meshes() {

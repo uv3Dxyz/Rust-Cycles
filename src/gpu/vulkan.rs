@@ -6,7 +6,30 @@ use super::pack::Acceleration;
 use ash::{Entry, vk};
 use std::ffi::CStr;
 use std::sync::Arc;
+mod cache;
 mod ray;
+
+struct Startup {
+    last: std::time::Instant,
+    enabled: bool,
+}
+impl Startup {
+    fn new() -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            enabled: std::env::var_os("RUST_CYCLES_PROFILE").is_some(),
+        }
+    }
+    fn mark(&mut self, stage: &str) {
+        if self.enabled {
+            eprintln!(
+                "Vulkan {stage} {:.3} ms",
+                self.last.elapsed().as_secs_f64() * 1000.
+            );
+            self.last = std::time::Instant::now();
+        }
+    }
+}
 
 type Result<T> = std::result::Result<T, String>;
 fn vkerr(e: vk::Result) -> String {
@@ -100,11 +123,7 @@ impl Drop for Instance {
     }
 }
 pub(super) fn adapters() -> Result<Vec<Adapter>> {
-    Ok(Instance::new()?
-        .devices()?
-        .into_iter()
-        .map(|(a, _, _)| a)
-        .collect())
+    Ok(Devices::open()?.0.into_iter().map(|p| p.adapter).collect())
 }
 
 #[derive(Default)]
@@ -116,6 +135,8 @@ struct Buffer {
 }
 pub(super) struct Session {
     _instance: Arc<Instance>,
+    physical: vk::PhysicalDevice,
+    ray_enabled: bool,
     device: ash::Device,
     queue: vk::Queue,
     family: u32,
@@ -131,22 +152,76 @@ pub(super) struct Session {
     pipeline: vk::Pipeline,
     commands: vk::CommandPool,
     cmd: vk::CommandBuffer,
+    pub seed: u32,
 }
 /// Keep physical device IDs and capabilities tied to the same live instance
 /// for scene packing, shader compilation, and queue creation on every worker.
+#[derive(Clone)]
 pub(super) struct Devices(Vec<Physical>);
+#[derive(Clone)]
 pub(super) struct Physical {
     instance: Arc<Instance>,
     adapter: Adapter,
     handle: vk::PhysicalDevice,
     family: u32,
 }
+// A cached device is idle and has no live child resources. Take exclusive
+// ownership for each session so two workers never submit to a shared queue.
+struct Idle {
+    instance: Arc<Instance>,
+    physical: vk::PhysicalDevice,
+    ray_enabled: bool,
+    device: Option<ash::Device>,
+}
+impl Drop for Idle {
+    fn drop(&mut self) {
+        if let Some(device) = self.device.take() {
+            // SAFETY: this entry owns the idle device and its parent instance.
+            unsafe {
+                device.destroy_device(None);
+            }
+        }
+    }
+}
+// Driver calls during thread-local destruction can run under the Windows
+// loader lock. Keep idle devices in a bounded process-wide pool instead.
+struct Pool {
+    devices: Option<Devices>,
+    idle: Vec<Idle>,
+}
+static POOL: std::sync::Mutex<Pool> = std::sync::Mutex::new(Pool {
+    devices: None,
+    idle: Vec::new(),
+});
+fn pool() -> std::sync::MutexGuard<'static, Pool> {
+    POOL.lock().unwrap_or_else(|e| e.into_inner())
+}
+pub(super) fn clear() {
+    // Serialize teardown with enumeration. A second instance while a
+    // renderer still references the old one can race driver unloading.
+    let mut p = pool();
+    p.idle.clear();
+    if let Some(devices) = &p.devices
+        && let Some(first) = devices.0.first()
+        && Arc::strong_count(&first.instance) > devices.len()
+    {
+        return;
+    }
+    p.devices = None;
+}
 impl Devices {
     pub fn open() -> Result<Self> {
+        let mut cache = pool();
+        if let Some(found) = cache.devices.clone() {
+            return Ok(found);
+        }
+        let mut profile = Startup::new();
         let instance = Arc::new(Instance::new()?);
-        Ok(Self(
-            instance
-                .devices()?
+        profile.mark("loader and instance");
+        let devices = instance.devices()?;
+        profile.mark("enumeration");
+        let found = Self(
+            devices
                 .into_iter()
                 .map(|(adapter, handle, family)| Physical {
                     instance: instance.clone(),
@@ -155,7 +230,12 @@ impl Devices {
                     family,
                 })
                 .collect(),
-        ))
+        );
+        cache.devices = Some(found.clone());
+        Ok(found)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
     }
     pub fn get(&self, index: usize) -> Result<&Physical> {
         self.0.get(index).ok_or_else(|| {
@@ -164,8 +244,21 @@ impl Devices {
     }
 }
 impl Physical {
-    pub fn ray_query(&self) -> bool {
+    pub fn info(&self) -> &Adapter {
+        &self.adapter
+    }
+    pub fn ray_query(&self, scene: &crate::Scene) -> bool {
+        // The first acceleration build on integrated drivers can dwarf a
+        // small render. Use the compute BVH for small instance workloads.
         self.adapter.ray_query
+            && (self.adapter.discrete
+                || scene
+                    .objects
+                    .iter()
+                    .filter_map(|o| o.geometry.mesh.as_ref())
+                    .map(|m| m.tris.len())
+                    .sum::<usize>()
+                    > 512)
     }
     pub fn session(
         &self,
@@ -185,6 +278,7 @@ impl Session {
         film_words: usize,
         rt: &Acceleration,
     ) -> Result<Self> {
+        let mut profile = Startup::new();
         let (instance, adapter, physical, family) =
             (gpu.instance.clone(), &gpu.adapter, gpu.handle, gpu.family);
         let queue_info = [vk::DeviceQueueCreateInfo::default()
@@ -209,10 +303,24 @@ impl Session {
                     .push_next(&mut accel)
                     .push_next(&mut bda);
             }
-            let device = instance
-                .api
-                .create_device(physical, &info, None)
-                .map_err(vkerr)?;
+            let ray_enabled = rt.lookup.is_some();
+            let cached = (|| {
+                let mut cache = pool();
+                let devices = &mut cache.idle;
+                let i = devices.iter().position(|v| {
+                    v.physical == physical
+                        && v.ray_enabled == ray_enabled
+                        && Arc::ptr_eq(&v.instance, &instance)
+                })?;
+                devices.swap_remove(i).device.take()
+            })();
+            let device = match cached {
+                Some(device) => device,
+                None => instance
+                    .api
+                    .create_device(physical, &info, None)
+                    .map_err(vkerr)?,
+            };
             let limits = instance.api.get_physical_device_properties(physical).limits;
             Self {
                 queue: device.get_device_queue(family, 0),
@@ -221,6 +329,8 @@ impl Session {
                 max_bytes: limits.max_storage_buffer_range as u64,
                 memory: instance.api.get_physical_device_memory_properties(physical),
                 _instance: instance,
+                physical,
+                ray_enabled,
                 buffers: vec![Buffer::default(), Buffer::default()],
                 readback: None,
                 ray: None,
@@ -231,8 +341,10 @@ impl Session {
                 pipeline: Default::default(),
                 commands: Default::default(),
                 cmd: Default::default(),
+                seed: 0,
             }
         };
+        profile.mark("device");
         session.allocate(0, scene.len())?;
         session.allocate(1, film_words)?;
         // Reading a whole tile directly over a write-combined PCIe mapping
@@ -262,10 +374,13 @@ impl Session {
                 )
                 .map_err(vkerr)?[0];
         }
+        profile.mark("buffers");
         if rt.lookup.is_some() {
             session.build_tree(rt, physical)?;
         }
+        profile.mark("acceleration structures");
         session.pipeline(code)?;
+        profile.mark("pipeline");
         Ok(session)
     }
     fn allocate(&mut self, index: usize, words: usize) -> Result<()> {
@@ -429,7 +544,7 @@ impl Session {
             }
             let push = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
-                .size(12)];
+                .size(20)];
             self.pipeline_layout = d
                 .create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
@@ -448,9 +563,56 @@ impl Session {
             let create = [vk::ComputePipelineCreateInfo::default()
                 .layout(self.pipeline_layout)
                 .stage(stage)];
-            let result = d.create_compute_pipelines(vk::PipelineCache::null(), &create, None);
+            let properties = self
+                ._instance
+                .api
+                .get_physical_device_properties(self.physical);
+            let disk = cache::Cache::new(&properties, code);
+            let bytes = disk
+                .as_ref()
+                .and_then(cache::Cache::read)
+                .unwrap_or_default();
+            let mut cache = d
+                .create_pipeline_cache(
+                    &vk::PipelineCacheCreateInfo::default().initial_data(&bytes),
+                    None,
+                )
+                .unwrap_or_default();
+            let result = d.create_compute_pipelines(cache, &create, None);
+            if std::env::var_os("RUST_CYCLES_PROFILE").is_some() {
+                eprintln!("Vulkan pipeline cache input {} bytes", bytes.len());
+            }
+            let retry = result.is_err() && !bytes.is_empty();
+            let result = if retry {
+                if let Err((partial, _)) = result {
+                    for p in partial {
+                        d.destroy_pipeline(p, None);
+                    }
+                }
+                d.destroy_pipeline_cache(cache, None);
+                cache = d
+                    .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                    .unwrap_or_default();
+                d.create_compute_pipelines(cache, &create, None)
+            } else {
+                result
+            };
+            if result.is_ok()
+                && cache != vk::PipelineCache::null()
+                && (bytes.is_empty() || retry)
+                && let Some(disk) = disk
+                && let Ok(data) = d.get_pipeline_cache_data(cache)
+            {
+                disk.save(&data);
+            }
+            d.destroy_pipeline_cache(cache, None);
             d.destroy_shader_module(module, None);
-            self.pipeline = result.map_err(|(_, err)| vkerr(err))?[0];
+            self.pipeline = result.map_err(|(partial, err)| {
+                for p in partial {
+                    d.destroy_pipeline(p, None);
+                }
+                vkerr(err)
+            })?[0];
         }
         Ok(())
     }
@@ -493,6 +655,7 @@ impl Session {
         step: u32,
     ) -> Result<()> {
         while n < target {
+            let reset = n == 0;
             let mut steps = [0; 4];
             let mut used = 0;
             while used < steps.len() && n < target {
@@ -500,11 +663,14 @@ impl Session {
                 steps[used] = n;
                 used += 1;
             }
-            self.dispatch(start, end, &steps[..used])?;
+            self.dispatch_steps(start, end, &steps[..used], reset)?;
         }
         Ok(())
     }
     pub fn dispatch(&mut self, start: u32, end: u32, steps: &[u32]) -> Result<()> {
+        self.dispatch_steps(start, end, steps, false)
+    }
+    fn dispatch_steps(&mut self, start: u32, end: u32, steps: &[u32], reset: bool) -> Result<()> {
         // SAFETY: each invocation owns a distinct pixel. A barrier makes
         // shader writes available to the next dispatch or readback.
         self.submit(|s, cmd| unsafe {
@@ -518,9 +684,15 @@ impl Session {
                 &[s.set],
                 &[],
             );
-            for &samples in steps {
-                let mut push = [0u8; 12];
-                for (slot, v) in push.chunks_mut(4).zip([start, end, samples]) {
+            for (i, &samples) in steps.iter().enumerate() {
+                let mut push = [0u8; 20];
+                for (slot, v) in push.chunks_mut(4).zip([
+                    start,
+                    end,
+                    samples,
+                    s.seed,
+                    u32::from(reset && i == 0),
+                ]) {
                     slot.copy_from_slice(&v.to_ne_bytes());
                 }
                 d.cmd_push_constants(
@@ -604,7 +776,7 @@ impl Drop for Session {
         // accept null handles, including when construction returned an error.
         unsafe {
             let d = &self.device;
-            let _ = d.device_wait_idle();
+            let idle = d.device_wait_idle().is_ok();
             d.destroy_command_pool(self.commands, None);
             d.destroy_pipeline(self.pipeline, None);
             d.destroy_pipeline_layout(self.pipeline_layout, None);
@@ -619,7 +791,37 @@ impl Drop for Session {
                 d.destroy_buffer(b.handle, None);
                 d.free_memory(b.memory, None);
             }
-            d.destroy_device(None);
+            let parked = idle
+                && self.pipeline != vk::Pipeline::null()
+                && (|| {
+                    let mut cache = pool();
+                    if !cache.devices.as_ref().is_some_and(|d| {
+                        d.0.iter()
+                            .any(|p| Arc::ptr_eq(&p.instance, &self._instance))
+                    }) {
+                        return false;
+                    }
+                    let pool = &mut cache.idle;
+                    if pool.len() >= 4
+                        || pool.iter().any(|v| {
+                            v.physical == self.physical
+                                && v.ray_enabled == self.ray_enabled
+                                && Arc::ptr_eq(&v.instance, &self._instance)
+                        })
+                    {
+                        return false;
+                    }
+                    pool.push(Idle {
+                        instance: self._instance.clone(),
+                        physical: self.physical,
+                        ray_enabled: self.ray_enabled,
+                        device: Some(d.clone()),
+                    });
+                    true
+                })();
+            if !parked {
+                d.destroy_device(None);
+            }
         }
     }
 }

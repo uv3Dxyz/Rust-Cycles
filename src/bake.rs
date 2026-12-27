@@ -121,7 +121,8 @@ pub fn bake(scene: &Scene, s: &Settings, object: usize, pass: BakePass) -> Resul
                     samples = s.samples;
                     let mut visible = 0;
                     for sample in 0..samples {
-                        let wi = Sampler::new(s.seed, i as u32, sample).cosine(mat.n);
+                        let wi =
+                            Sampler::new(s.seed, i as u32, sample).scatter_cosine(mat.n, false);
                         let ray = Ray::spawn(h.p, h.geometric, wi, 0.5);
                         if !scene.occluded(ray, f32::INFINITY) {
                             visible += 1;

@@ -55,7 +55,11 @@ impl PhotonMap {
         let restrict_casters = scene.objects.iter().any(|o| o.caustics_caster);
         let restrict_receivers = scene.objects.iter().any(|o| o.caustics_receiver);
         for (i, light) in lights.iter().enumerate() {
-            let Light::Point { position, power } = *light else {
+            let (Light::Point { position, power }
+            | Light::Sphere {
+                position, power, ..
+            }) = *light
+            else {
                 continue;
             };
             for index in 0..count {

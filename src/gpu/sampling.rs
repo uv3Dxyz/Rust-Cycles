@@ -33,13 +33,19 @@ pub fn rotate<'a>(v: E<'a>, n: E<'a>) -> E<'a> {
 }
 pub struct Rng<'a> {
     state: Var<'a>,
+    key: E<'a>,
+    index: E<'a>,
 }
 impl<'a> Rng<'a> {
     pub fn new(seed: u32, pixel: E<'a>, sample: E<'a>) -> Self {
         let k = pixel.k;
         let key = scramble(pixel.xor(scramble(k.u(seed))));
         let state = scramble(key.xor(sample * k.u(0x9e3779b9))).var();
-        Self { state }
+        Self {
+            state,
+            key,
+            index: sample,
+        }
     }
     pub fn camera(
         camera: &Camera,
@@ -48,20 +54,18 @@ impl<'a> Rng<'a> {
         sample: E<'a>,
     ) -> (Self, Ray<'a>, E<'a>) {
         let k = pixel.k;
-        let key = scramble(pixel.xor(scramble(k.u(settings.seed))));
-        let rng = Self::new(settings.seed, pixel, sample);
+        let key = scramble(pixel.xor(scramble(k.param(3))));
+        let rng = Self {
+            key,
+            index: sample,
+            state: scramble(key.xor(sample * k.u(0x9e3779b9))).var(),
+        };
         let jx = uniform(sample.reverse().xor(key));
-        let n = sample.var();
-        let (jy, f) = (k.f(0.).var(), k.f(1. / 3.).var());
-        k.repeat(
-            || n.get().gt(k.u(0)),
-            || {
-                jy.add(n.get().modulo(k.u(3)).float() * f.get());
-                n.set(n.get() / k.u(3));
-                f.set(f.get() / k.f(3.));
-            },
-        );
-        let jy = (jy.get() + uniform(scramble(key.xor(k.u(931))))).frac();
+        let mut y = sample;
+        for (shift, mask) in crate::sampling::SOBOL_STAGES {
+            y = y.xor(y.shr(k.u(shift)).bitand(k.u(mask)));
+        }
+        let jy = uniform(y.reverse().xor(scramble(key.xor(k.u(931)))));
         let (w, h) = (settings.width, settings.height);
         let x = (pixel.modulo(k.u(w)).float() + jx) / k.f(w as f32);
         let y = ((pixel / k.u(w)).float() + jy) / k.f(h as f32);
@@ -113,6 +117,17 @@ impl<'a> Rng<'a> {
             },
             valid,
         )
+    }
+    pub fn direct(&self, base: u32, depth: E<'a>, dim: usize) -> E<'a> {
+        let k = depth.k;
+        let n = k.u(crate::sampling::DIRECT.len() as u32);
+        let row = k.u(base) + self.index.modulo(n) * k.u(crate::sampling::SHIFTS.len() as u32);
+        let shift = scramble(self.key.xor(k.u(crate::sampling::SHIFTS[dim])));
+        let value = uniform(row.word(dim as u32).xor(shift));
+        depth
+            .eq(k.u(0))
+            .and(self.index.lt(n))
+            .select(value, self.next())
     }
     pub fn next(&self) -> E<'a> {
         let state = self.state.get();

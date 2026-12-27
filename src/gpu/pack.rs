@@ -8,6 +8,7 @@ use std::{collections::HashMap, f32::consts::PI, sync::Arc};
 
 pub const SKY_W: u32 = crate::scene::W as u32;
 pub const SKY_H: u32 = crate::scene::H as u32;
+pub const TRIANGLE_WORDS: u32 = 36;
 #[derive(Default)]
 pub(super) struct Acceleration {
     pub vertices: Vec<Vec<u32>>,
@@ -19,6 +20,7 @@ pub struct Packed {
     pub data: Vec<u32>,
     pub root: u32,
     pub lights: u32,
+    pub direct: u32,
     pub light_count: u32,
     pub sky: u32,
     pub sky_probability: f32,
@@ -91,7 +93,9 @@ impl Packed {
                         a.uv,
                         b.uv,
                         c.uv,
-                        t.tangent,
+                        t.tangent[0],
+                        t.tangent[1],
+                        t.tangent[2],
                     ] {
                         vector(&mut data, v);
                     }
@@ -143,6 +147,10 @@ impl Packed {
             let (origin, scale) = obj.geometry.texture_space();
             vector(&mut data, origin);
             vector(&mut data, scale);
+            if let Some(exposure) = &scene.exposed_sky {
+                data.push(first);
+                data.extend(exposure.faces[i].iter().map(|&v| v as u32));
+            }
         }
         let root = if rt_map.is_empty() {
             scene.tree.pack(&mut data, &objects)
@@ -183,6 +191,18 @@ impl Packed {
                     probability,
                     [position, ZERO, ZERO, ZERO, power, ZERO],
                     0.,
+                    0.,
+                    (0, 0),
+                ),
+                Emitter::Analytic(Light::Sphere {
+                    position,
+                    power,
+                    radius,
+                }) => add(
+                    6,
+                    probability,
+                    [position, ZERO, ZERO, ZERO, power, ZERO],
+                    radius,
                     0.,
                     (0, 0),
                 ),
@@ -235,7 +255,7 @@ impl Packed {
                                 ],
                                 0.,
                                 0.,
-                                (objects[j], geometry[j].1 + 30 * id as u32),
+                                (objects[j], geometry[j].1 + TRIANGLE_WORDS * id as u32),
                             );
                         }
                     } else {
@@ -260,6 +280,8 @@ impl Packed {
             sky(scene, &mut data)
         };
         let photons = scene.photons.pack(&mut data);
+        let direct = data.len() as u32;
+        data.extend_from_slice(crate::sampling::DIRECT.as_flattened());
         if data.len() > u32::MAX as usize / 4 {
             return Err("GPU scene exceeds 4 GiB".into());
         }
@@ -268,6 +290,7 @@ impl Packed {
             data,
             root,
             lights,
+            direct,
             light_count: distribution.len() as u32,
             sky,
             sky_probability,

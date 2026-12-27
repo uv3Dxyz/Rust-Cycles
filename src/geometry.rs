@@ -5,7 +5,7 @@ use crate::{
 };
 use std::{
     f32::consts::{PI, TAU},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -31,8 +31,8 @@ pub(crate) struct Surface<'a> {
 
 pub(crate) struct Triangle {
     pub v: [Vertex; 3],
-    ng: Vec3,
-    pub tangent: Vec3,
+    pub(crate) ng: Vec3,
+    pub tangent: [Vec3; 3],
 }
 impl Triangle {
     fn new(v: [Vertex; 3]) -> Self {
@@ -44,12 +44,22 @@ impl Triangle {
         if tangent == ZERO {
             tangent = e.unit();
         }
-        Self { v, ng, tangent }
+        Self {
+            v,
+            ng,
+            tangent: [tangent; 3],
+        }
+    }
+    fn coordinates(&self, u: f32, v: f32) -> (Vec3, Vec3) {
+        let [a, b, c] = self.v;
+        let w = 1. - u - v;
+        let local = a.position * w + b.position * u + c.position * v;
+        (local, a.uv * w + b.uv * u + c.uv * v)
     }
     pub(crate) fn surface(&self, u: f32, v: f32) -> Surface<'static> {
         let [a, b, c] = self.v;
         let w = 1. - u - v;
-        let local = a.position * w + b.position * u + c.position * v;
+        let (local, uv) = self.coordinates(u, v);
         let geometric = self.ng;
         let mut normal = (a.normal * w + b.normal * u + c.normal * v).unit();
         if normal == ZERO {
@@ -64,13 +74,13 @@ impl Triangle {
             local,
             geometric,
             normal,
-            tangent: self.tangent,
-            uv: a.uv * w + b.uv * u + c.uv * v,
+            tangent: self.tangent[0] * w + self.tangent[1] * u + self.tangent[2] * v,
+            uv,
             area_pdf: 0.,
             space: None,
         }
     }
-    fn hit(&self, ray: Ray, end: f32) -> Option<(f32, (f32, f32))> {
+    pub(crate) fn hit(&self, ray: Ray, end: f32) -> Option<(f32, (f32, f32))> {
         let [a, b, c] = self.v;
         let e = b.position - a.position;
         let f = c.position - a.position;
@@ -99,7 +109,82 @@ pub(crate) struct Mesh {
     pub tree: Bvh,
     areas: Distribution,
     texture_space: (Vec3, Vec3),
+    support: Vec<OnceLock<f32>>,
 }
+impl Mesh {
+    // A ray starting beyond every vertex along a face normal and moving
+    // farther away cannot hit this mesh. Test the actual offset ray, even
+    // for concave geometry. Cache one upper bound per queried face.
+    fn outside(&self, face: usize, ray: Ray) -> bool {
+        let n = self.tris[face].ng;
+        let distance =
+            |v: Vec3| n.dot(v) - 8. * f32::EPSILON * n.map(f32::abs).dot(v.map(f32::abs));
+        if distance(ray.d) <= 0. {
+            return false;
+        }
+        let bound = self.support[face].get_or_init(|| {
+            let mut max = f32::NEG_INFINITY;
+            for t in &self.tris {
+                for v in &t.v {
+                    let upper = -distance(-v.position);
+                    if !upper.is_finite() {
+                        return f32::INFINITY;
+                    }
+                    max = max.max(upper);
+                }
+            }
+            max
+        });
+        distance(ray.o) > *bound
+    }
+}
+// Accumulate corner-angle weighted tangents on smooth UV islands. Corners
+// across a normal split, mirrored chart or UV seam must stay independent.
+fn smooth_tangents(triangles: &mut [Triangle]) {
+    let mut tangents = std::collections::HashMap::new();
+    let orientation = |t: &Triangle| {
+        let a = t.v[1].uv - t.v[0].uv;
+        let b = t.v[2].uv - t.v[0].uv;
+        a.0 * b.1 - a.1 * b.0
+    };
+    let key = |v: Vertex, det: f32| {
+        let bits = |p: Vec3| [p.0.to_bits(), p.1.to_bits(), p.2.to_bits()];
+        (bits(v.position), bits(v.normal), bits(v.uv), det < 0.)
+    };
+    for tri in triangles.iter() {
+        let det = orientation(tri);
+        if det == 0. {
+            continue;
+        }
+        for (i, &v) in tri.v.iter().enumerate() {
+            if v.normal == ZERO {
+                continue;
+            }
+            let project = |x: Vec3| (x - v.normal * x.dot(v.normal)).unit();
+            let a = project(tri.v[(i + 1) % 3].position - v.position);
+            let b = project(tri.v[(i + 2) % 3].position - v.position);
+            let angle = a.dot(b).clamp(-1., 1.).acos();
+            *tangents.entry(key(v, det)).or_insert(ZERO) += project(tri.tangent[i]) * angle;
+        }
+    }
+    if tangents.is_empty() {
+        return;
+    }
+    for tri in triangles {
+        let det = orientation(tri);
+        if det == 0. {
+            continue;
+        }
+        for (i, &v) in tri.v.iter().enumerate() {
+            if let Some(t) = tangents.get(&key(v, det))
+                && *t != ZERO
+            {
+                tri.tangent[i] = t.unit();
+            }
+        }
+    }
+}
+
 /// Local-space geometry shared by any number of instances.
 pub struct Geometry {
     pub(crate) mesh: Option<Mesh>,
@@ -109,6 +194,12 @@ impl Geometry {
         Arc::new(Self { mesh: None })
     }
     pub fn triangles(input: impl IntoIterator<Item = [Vertex; 3]>) -> Result<Arc<Self>, String> {
+        Self::triangles_with_bounds(input, None)
+    }
+    pub(crate) fn triangles_with_bounds(
+        input: impl IntoIterator<Item = [Vertex; 3]>,
+        texture_bounds: Option<Bounds>,
+    ) -> Result<Arc<Self>, String> {
         let mut areas = Distribution::default();
         let input = input.into_iter();
         let capacity = input.size_hint().0.min(1_000_000);
@@ -141,14 +232,24 @@ impl Geometry {
         if tris.is_empty() {
             return Err("mesh contains no non-degenerate triangles".into());
         }
+        if texture_bounds.is_some() {
+            smooth_tangents(&mut tris);
+        }
         let tree = Bvh::new(&boxes);
-        let b = tree.bounds();
+        let b = texture_bounds.unwrap_or_else(|| tree.bounds());
         let texture_space = (
             b.lo,
             (b.hi - b.lo).map(|w| if w > 1e-10 { 1. / w } else { 0. }),
         );
         Ok(Arc::new(Self {
             mesh: Some(Mesh {
+                // Cap the worst-case cost of scanning vertices. Small
+                // meshes are already cheap to traverse directly.
+                support: if (32..=2048).contains(&tris.len()) {
+                    vec![OnceLock::new(); tris.len()]
+                } else {
+                    vec![]
+                },
                 tris,
                 tree,
                 texture_space,
@@ -277,11 +378,16 @@ impl Instance {
         h.space = Some((&self.inverse, self.geometry.texture_space().1));
         h.generated = self.geometry.generated(h.local);
         h.p = self.transform.point(h.local) + self.motion * time;
+        let flat = h.geometric == h.normal;
         let n = self.inverse.transpose_vector(h.geometric);
         // dA_world = |det M| * |M^-T n| * dA_local, including for ellipsoids.
         h.area_pdf = 1. / (self.area_scale * n.length());
         h.geometric = n.unit();
-        h.normal = self.inverse.transpose_vector(h.normal).unit();
+        h.normal = if flat {
+            h.geometric
+        } else {
+            self.inverse.transpose_vector(h.normal).unit()
+        };
         let tangent = self.transform.vector(h.tangent);
         h.tangent = (tangent - h.normal * h.normal.dot(tangent)).unit();
         if h.tangent == ZERO {
@@ -292,7 +398,7 @@ impl Instance {
     pub fn sample(&self, s: &mut Sampler, time: f32) -> Surface<'_> {
         self.to_world(self.geometry.sample(s), time)
     }
-    fn local_ray(&self, ray: Ray) -> Ray {
+    pub(crate) fn local_ray(&self, ray: Ray) -> Ray {
         // Preserve world distance by keeping the transformed direction unnormalized.
         Ray {
             o: self.local_point(ray.o, ray.time),
@@ -307,6 +413,11 @@ impl Instance {
         }
         Geometry::sphere_distance(r, end).is_some()
     }
+    pub fn escapes(&self, face: usize, ray: Ray) -> bool {
+        self.geometry.mesh.as_ref().is_some_and(|mesh| {
+            face < mesh.support.len() && mesh.outside(face, self.local_ray(ray))
+        })
+    }
     pub fn intersect(&self, ray: Ray, end: f32) -> Option<(f32, LocalHit)> {
         let r = self.local_ray(ray);
         if let Some(m) = &self.geometry.mesh {
@@ -316,6 +427,16 @@ impl Instance {
             });
         }
         Geometry::sphere_distance(r, end).map(|t| (t, LocalHit::Sphere(r.at(t))))
+    }
+    pub(crate) fn coordinates(&self, i: usize, u: f32, v: f32) -> Surface<'_> {
+        let (local, uv) = self.geometry.mesh.as_ref().unwrap().tris[i].coordinates(u, v);
+        Surface {
+            local,
+            uv,
+            p: self.transform.point(local),
+            generated: self.geometry.generated(local),
+            ..Surface::default()
+        }
     }
     pub fn surface(&self, h: LocalHit, time: f32) -> Surface<'_> {
         let local = match h {
@@ -335,6 +456,28 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn outward_rays_must_clear_the_entire_mesh() {
+        let flat = |z| {
+            [Vec3(-1., -1., z), Vec3(1., -1., z), Vec3(0., 1., z)].map(|position| Vertex {
+                position,
+                ..Default::default()
+            })
+        };
+        let ray = Ray::spawn(ZERO, Z, Z, 0.);
+        for overlap in [false, true] {
+            let mut tris = vec![flat(0.); 32];
+            if overlap {
+                tris.push(flat(0.5));
+            }
+            let obj =
+                Instance::new(Geometry::triangles(tris).unwrap(), Transform::default(), 0).unwrap();
+            assert_eq!(obj.escapes(0, ray), !overlap);
+            assert_eq!(obj.occludes(ray, 1.), overlap);
+            assert!(!obj.escapes(0, Ray { d: -Z, ..ray }));
+            assert!(!obj.escapes(0, Ray { o: ZERO, ..ray }));
+        }
+    }
     #[test]
     fn motion_and_nonuniform_scale_preserve_distance() {
         let mut sphere = Instance::new(

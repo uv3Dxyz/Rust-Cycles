@@ -39,7 +39,25 @@ impl Bounds {
             hi: center + r + motion.max(ZERO) + pad,
         }
     }
-    fn entry(self, ray: Ray, inv: Vec3, mut end: f32) -> f32 {
+    #[inline]
+    fn entry(self, ray: Ray, inv: Vec3, end: f32) -> f32 {
+        if !inv.finite() {
+            return self.parallel_entry(ray, inv, end);
+        }
+        // Non-parallel rays have finite reciprocals. Use ordered comparisons
+        // in this hot loop and keep the on-plane case in parallel_entry.
+        let a = (self.lo - ray.o) * inv;
+        let b = (self.hi - ray.o) * inv;
+        let min = |x: f32, y: f32| if x < y { x } else { y };
+        let max = |x: f32, y: f32| if x > y { x } else { y };
+        let near = max(
+            max(ray.min, min(a.0, b.0)),
+            max(min(a.1, b.1), min(a.2, b.2)),
+        );
+        let far = min(min(end, max(a.0, b.0)), min(max(a.1, b.1), max(a.2, b.2)));
+        if far >= near { near } else { f32::INFINITY }
+    }
+    fn parallel_entry(self, ray: Ray, inv: Vec3, mut end: f32) -> f32 {
         let mut start = ray.min;
         for i in 0..3 {
             if ray.d[i] == 0. {
@@ -236,17 +254,32 @@ impl Bvh {
         if root >= end {
             return None;
         }
-        let mut stack = [(0usize, 0.); MAX_DEPTH + 1];
-        stack[0].1 = root;
-        let mut len = 1;
-        while len != 0 {
-            len -= 1;
-            let (idx, entry) = stack[len];
-            if entry >= end {
-                continue;
-            }
+        // Descend directly into the nearer child. Only a second live
+        // subtree needs stack space, and the stack is never touched for
+        // a single leaf (common for small meshes and scene roots).
+        let mut stack = [(0usize, 0.); MAX_DEPTH];
+        let mut len = 0;
+        let mut idx = 0;
+        'walk: loop {
             let Node { first, count, .. } = self.nodes[idx];
-            if count != 0 {
+            if count == 0 {
+                let a = self.nodes[first].bounds.entry(ray, inv, end);
+                let b = self.nodes[first + 1].bounds.entry(ray, inv, end);
+                if a < end {
+                    idx = first;
+                    if b < end {
+                        let right_first = usize::from(b < a);
+                        idx += right_first;
+                        stack[len] = (first + 1 - right_first, if b < a { a } else { b });
+                        len += 1;
+                    }
+                    continue;
+                }
+                if b < end {
+                    idx = first + 1;
+                    continue;
+                }
+            } else {
                 for &i in &self.order[first..first + count] {
                     if let Some((t, hit)) = intersect(i, end) {
                         if FIRST {
@@ -256,19 +289,16 @@ impl Bvh {
                         result = Some((t, hit));
                     }
                 }
-            } else {
-                let a = self.nodes[first].bounds.entry(ray, inv, end);
-                let b = self.nodes[first + 1].bounds.entry(ray, inv, end);
-                let children = [(first, a), (first + 1, b)];
-                let near = usize::from(b < a);
-                for child in [children[1 - near], children[near]] {
-                    if child.1 < end {
-                        stack[len] = child;
-                        len += 1;
-                    }
+            }
+            while len != 0 {
+                len -= 1;
+                let (next, entry) = stack[len];
+                if entry < end {
+                    idx = next;
+                    continue 'walk;
                 }
             }
+            return result;
         }
-        result
     }
 }

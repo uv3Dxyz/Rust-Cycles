@@ -238,7 +238,21 @@ fn light(b: &mut SceneBuilder, l: Record, m: Transform) -> Res<()> {
             obj.camera_visible = false;
             return Ok(());
         }
-        _ => Light::Point { position, power },
+        _ => {
+            let radius = l
+                .float("radius")
+                .or_else(|| l.float("area_size"))
+                .unwrap_or(0.);
+            if radius > 0. && radius.is_finite() {
+                Light::Sphere {
+                    position,
+                    power,
+                    radius,
+                }
+            } else {
+                Light::Point { position, power }
+            }
+        }
     };
     b.lights.push(kind);
     Ok(())
@@ -480,7 +494,7 @@ fn import(
     if let Some(world) = scene.link("world") {
         b.world = nodes::compile(world, base, None, &b.camera, &s, scene, &mut images)?.0;
     }
-    let mut meshes = HashMap::<(u64, Vec<bool>), mesh::Parts>::new();
+    let mut meshes = HashMap::<(u64, Vec<crate::loader::Subdivision>), mesh::Parts>::new();
     let mut materials = HashMap::new();
     for (instance, (o, m, visible)) in placements(&objects)?.into_iter().enumerate() {
         let Some(data) = o.link("data") else {
@@ -520,7 +534,16 @@ fn import(
                             .int("subdivType")
                             .or_else(|| modifier.int("subdiv_type"))
                             != Some(1);
-                        levels.extend(std::iter::repeat_n(smooth, count as usize));
+                        for level in 0..count {
+                            levels.push(crate::loader::Subdivision {
+                                smooth,
+                                corners: modifier.int("boundary_smooth") == Some(1),
+                                smooth_uv: modifier.int("uv_smooth").unwrap_or(1) != 0,
+                                limit: smooth
+                                    && level + 1 == count
+                                    && modifier.int("flags").unwrap_or(0) & 64 == 0,
+                            });
+                        }
                     } else {
                         report.warnings.push(format!(
                             "{} skips modifier '{}' ({})",

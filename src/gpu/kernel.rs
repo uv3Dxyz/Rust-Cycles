@@ -12,7 +12,11 @@ use crate::{
     shader::gpu::{Compiler, Inputs},
 };
 use std::collections::HashMap;
-const WORDS: u32 = 30;
+// Samples, variance, RGB and alpha fit in six words. Other passes require
+// the full layout, including the guides used by the denoiser.
+fn stride(full: bool) -> usize {
+    if full { 30 } else { 6 }
+}
 fn mis<'a>(a: E<'a>, b: E<'a>) -> E<'a> {
     let k = a.k;
     a.eq(k.f(0.))
@@ -64,38 +68,103 @@ impl<'a> Sample<'a> {
             || self.indirect.add(clamp(c, settings.clamp_indirect)),
         );
     }
-    fn accumulate(self, ptr: E<'a>, count: E<'a>) {
-        let k = ptr.k;
-        let f = k.f(1.) / (count + k.u(1)).float();
-        let c =
-            self.direct.get() + self.indirect.get() + self.emission.get() + self.environment.get();
-        let old = ptr.out_vec(2);
-        let mean = old.mix(c, f);
-        let m2 = ptr.out_float(1) + (c - old).lum() * (c - mean).lum();
-        ptr.store(0, count + k.u(1));
-        ptr.store(1, m2);
-        ptr.store(2, mean);
-        for (off, v) in [
+    fn vectors(&self) -> [(u32, Var<'a>); 7] {
+        [
             (5, self.direct),
             (8, self.indirect),
             (11, self.emission),
             (14, self.environment),
             (17, self.normal),
             (20, self.albedo),
-        ] {
-            ptr.store(off, ptr.out_vec(off).mix(v.get(), f));
-        }
-        ptr.store(23, ptr.out_float(23).mix(self.depth.get(), f));
-        ptr.store(24, ptr.out_float(24).mix(self.alpha.get(), f));
-        ptr.store(25, ptr.out_vec(25).mix(self.uv.get(), f));
-        k.when(count.eq(k.u(0)), || {
-            ptr.store(28, self.object.get());
-            ptr.store(29, self.material.get());
-        });
+            (25, self.uv),
+        ]
     }
 }
 
-fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
+// One invocation owns the same pixel for the whole dispatch. Keep running
+// means local, including Welford state for the per-sample adaptive decision.
+struct Accumulation<'a> {
+    passes: Sample<'a>,
+    count: Var<'a>,
+    mean: Var<'a>,
+    m2: Var<'a>,
+}
+impl<'a> Accumulation<'a> {
+    fn load(ptr: E<'a>, full: bool) -> Self {
+        let k = ptr.k;
+        let acc = Self {
+            passes: Sample::new(k),
+            count: k.u(0).var(),
+            mean: k.v(ZERO).var(),
+            m2: k.f(0.).var(),
+        };
+        k.when(k.param(4).eq(k.u(0)), || {
+            acc.count.set(ptr.output(0));
+            acc.m2.set(ptr.out_float(1));
+            acc.mean.set(ptr.out_vec(2));
+            if !full {
+                acc.passes.alpha.set(ptr.out_float(5));
+                return;
+            }
+            for (off, v) in acc.passes.vectors() {
+                v.set(ptr.out_vec(off));
+            }
+            acc.passes.depth.set(ptr.out_float(23));
+            acc.passes.alpha.set(ptr.out_float(24));
+            acc.passes.object.set(ptr.output(28));
+            acc.passes.material.set(ptr.output(29));
+        });
+        acc
+    }
+    fn push(&self, s: Sample<'a>, full: bool) {
+        let n = self.count.get();
+        let k = n.k;
+        let f = k.f(1.) / (n + k.u(1)).float();
+        let color = s.direct.get() + s.indirect.get() + s.emission.get() + s.environment.get();
+        let old = self.mean.get();
+        let mean = old.mix(color, f);
+        self.m2.add((color - old).lum() * (color - mean).lum());
+        self.mean.set(mean);
+        let p = &self.passes;
+        p.alpha.set(p.alpha.get().mix(s.alpha.get(), f));
+        self.count.add(k.u(1));
+        if !full {
+            return;
+        }
+        for ((_, dst), (_, src)) in self.passes.vectors().into_iter().zip(s.vectors()) {
+            dst.set(dst.get().mix(src.get(), f));
+        }
+        p.depth.set(p.depth.get().mix(s.depth.get(), f));
+        k.when(n.eq(k.u(0)), || {
+            p.object.set(s.object.get());
+            p.material.set(s.material.get());
+        });
+    }
+    fn store(&self, ptr: E<'a>, full: bool) {
+        ptr.store(0, self.count.get());
+        ptr.store(1, self.m2.get());
+        ptr.store(2, self.mean.get());
+        if !full {
+            ptr.store(5, self.passes.alpha.get());
+            return;
+        }
+        for (off, v) in self.passes.vectors() {
+            ptr.store(off, v.get());
+        }
+        ptr.store(23, self.passes.depth.get());
+        ptr.store(24, self.passes.alpha.get());
+        ptr.store(28, self.passes.object.get());
+        ptr.store(29, self.passes.material.get());
+    }
+}
+
+fn program(scene: &Scene, s: &Settings, packed: &mut Packed, full: bool) -> Vec<u32> {
+    let unlit = scene.volumes.is_empty()
+        && !scene.world.has_medium()
+        && scene
+            .objects
+            .iter()
+            .all(|obj| scene.shaders[obj.shader].emission_only());
     let mut kernel = Kernel::new();
     kernel.ray_table = packed.rt.lookup;
     let k = &kernel;
@@ -105,12 +174,14 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
     let volume_addresses = image_data.len() as u32;
     image_data.extend(scene.volumes.iter().map(|&id| packed.geometry[id].0));
     let mut compiler = Compiler {
+        ggx: None,
         data: &mut image_data,
         images: HashMap::new(),
     };
     k.when(pixel.lt(k.param(1)), || {
-        let ptr = k.index() * k.u(WORDS);
-        let count = ptr.output(0).var();
+        let ptr = k.index() * k.u(stride(full) as u32);
+        let pixel_state = Accumulation::load(ptr, full);
+        let count = pixel_state.count;
         k.repeat(
             || {
                 let n = count.get();
@@ -118,13 +189,16 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                 if s.adaptive_threshold <= 0. {
                     return more;
                 }
-                let error = (ptr.out_float(1).max(k.f(0.))
+                let error = (pixel_state.m2.get().max(k.f(0.))
                     / (n.float() * (n.float() - k.f(1.))).max(k.f(1.)))
                 .sqrt();
-                let converged = n
-                    .ge(k.u(s.adaptive_min_samples.max(4)))
-                    .and(n.modulo(k.u(4)).eq(k.u(0)))
-                    .and(error.le(k.f(s.adaptive_threshold) * (ptr.out_vec(2).lum() + k.f(0.01))));
+                let converged =
+                    n.ge(k.u(s.adaptive_min_samples.max(4)))
+                        .and(n.modulo(k.u(4)).eq(k.u(0)))
+                        .and(
+                            error.le(k.f(s.adaptive_threshold)
+                                * (pixel_state.mean.get().lum() + k.f(0.01))),
+                        );
                 more.and(converged.not())
             },
             || {
@@ -295,7 +369,64 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                                 );
                                 active.set(k.u(0).eq(k.u(1)));
                             });
-                            k.when(obj.gt(k.u(0)), || {
+                            if let Some(exposure) = &scene.exposed_sky
+                                && s.max_bounces > 0
+                                && s.clamp_direct <= 0.
+                            {
+                                k.when(obj.gt(k.u(0)).and(primary), || {
+                                    let h = isect.surface(ray);
+                                    let face = (isect.tri - obj.word(41))
+                                        / k.u(super::pack::TRIANGLE_WORDS);
+                                    let sky = exposure.sky;
+                                    k.when(h.front.and((obj + face).word(42).eq(k.u(1))), || {
+                                        let ctx = Inputs {
+                                            hit: h,
+                                            wo: -ray.d,
+                                            depth: depth.get(),
+                                            path,
+                                        };
+                                        let lamp = (packed.light_count > 0).then(|| {
+                                            lighting::light(
+                                                packed,
+                                                h.p,
+                                                time,
+                                                &rng,
+                                                scene,
+                                                &mut compiler,
+                                                depth.get(),
+                                            )
+                                        });
+                                        for (i, shader) in scene
+                                            .shaders
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, s)| s.simple_dielectric())
+                                        {
+                                            k.when(obj.word(15).eq(k.u(i as u32)), || {
+                                                let (albedo, sky_response, bsdf) = compiler
+                                                    .exposed(
+                                                        shader,
+                                                        ctx,
+                                                        lamp.as_ref().map(|l| l.d),
+                                                    );
+                                                let direct = lamp.as_ref().map_or(k.v(ZERO), |l| {
+                                                    bsdf * l.energy / l.pdf.max(k.f(1e-20))
+                                                });
+                                                sample.direct.set(k.v(sky) * sky_response + direct);
+                                                sample.albedo.set(albedo);
+                                            });
+                                        }
+                                        sample.alpha.set(k.f(1.));
+                                        sample.normal.set(h.n);
+                                        sample.depth.set(isect.t);
+                                        sample.uv.set(h.uv);
+                                        sample.object.set(obj.word(20) + k.u(1));
+                                        sample.material.set(obj.word(15) + k.u(1));
+                                        active.set(k.u(0).eq(k.u(1)));
+                                    });
+                                });
+                            }
+                            k.when(obj.gt(k.u(0)).and(active.get()), || {
                                 let h = isect.surface(ray);
                                 let wo = -ray.d;
                                 let ctx = Inputs {
@@ -304,8 +435,40 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                                     depth: depth.get(),
                                     path,
                                 };
-                                let mat =
-                                    compiler.shade(&scene.shaders, obj.word(15), ctx, rng.next());
+                                if unlit {
+                                    // Emission is terminal. Skip lobe selection, direct
+                                    // lighting, secondary rays and the bounce sampler.
+                                    let energy = k.v(ZERO).var();
+                                    for (i, shader) in scene
+                                        .shaders
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, shader)| shader.emission_only())
+                                    {
+                                        k.when(obj.word(15).eq(k.u(i as u32)), || {
+                                            energy.set(compiler.camera_emission(shader, ctx));
+                                        });
+                                    }
+                                    sample.emission.set(
+                                        h.front
+                                            .or(obj.word(18).eq(k.u(0)))
+                                            .select(energy.get(), k.v(ZERO)),
+                                    );
+                                    sample.alpha.set(k.f(1.));
+                                    sample.normal.set(h.n);
+                                    sample.depth.set(isect.t);
+                                    sample.uv.set(h.uv);
+                                    sample.object.set(obj.word(20) + k.u(1));
+                                    sample.material.set(obj.word(15) + k.u(1));
+                                    active.set(k.u(0).eq(k.u(1)));
+                                    return;
+                                }
+                                let pick = if scene.transparent_shadows {
+                                    rng.next()
+                                } else {
+                                    rng.direct(packed.direct, depth.get(), 3)
+                                };
+                                let mat = compiler.shade(&scene.shaders, obj.word(15), ctx, pick);
                                 if packed.photons.0 != 0 {
                                     k.when(
                                         mat.kind
@@ -355,10 +518,13 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                                                 depth.get(),
                                             );
                                             let (value, pdf) = mat.eval(wo, l.d);
+                                            let through =
+                                                (l.d.dot(h.ng) * ray.d.dot(h.ng)).gt(k.f(0.));
                                             k.when(
                                                 value
                                                     .peak()
                                                     .gt(k.f(0.))
+                                                    .and(mat.allows(through))
                                                     .and(l.energy.peak().gt(k.f(0.)))
                                                     .and(l.pdf.gt(k.f(0.))),
                                                 || {
@@ -376,8 +542,6 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                                                         min: k.f(0.),
                                                         time,
                                                     };
-                                                    let through = (l.d.dot(h.ng) * ray.d.dot(h.ng))
-                                                        .gt(k.f(0.));
                                                     let shadow_medium = medium.fork();
                                                     k.when(through, || {
                                                         shadow_medium.cross(obj, h.front)
@@ -409,7 +573,12 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                                         },
                                     );
                                 }
-                                let bounce = mat.sample(wo, &rng);
+                                let bounce = mat.sample(
+                                    wo,
+                                    &rng,
+                                    (!scene.transparent_shadows)
+                                        .then_some((packed.direct, depth.get())),
+                                );
                                 k.when(primary, || {
                                     camera_distance.add(isect.t);
                                     k.when(mat.pass().not(), || {
@@ -426,7 +595,8 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                                         sample.material.set(obj.word(15) + k.u(1));
                                     });
                                 });
-                                k.when((bounce.d.dot(h.ng) * ray.d.dot(h.ng)).gt(k.f(0.)), || {
+                                let trans = (bounce.d.dot(h.ng) * ray.d.dot(h.ng)).gt(k.f(0.));
+                                k.when(trans, || {
                                     medium.cross(obj, h.front);
                                 });
                                 beta.set(beta.get() * bounce.weight);
@@ -437,7 +607,8 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                                     beta.get()
                                         .peak()
                                         .gt(k.f(0.))
-                                        .and(beta.get().peak().lt(k.f(1e29))),
+                                        .and(beta.get().peak().lt(k.f(1e29)))
+                                        .and(mat.allows(trans)),
                                 );
                                 k.branch(
                                     mat.pass(),
@@ -446,8 +617,6 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                                         fn flag(x: E) -> E {
                                             x.select(x.k.f(1.), x.k.f(0.))
                                         }
-                                        let trans =
-                                            (bounce.d.dot(h.ng) * ray.d.dot(h.ng)).gt(k.f(0.));
                                         diffuse.set(flag(mat.diffuse()));
                                         singular.set(flag(bounce.pdf.eq(k.f(0.))));
                                         volume.set(k.f(0.));
@@ -466,10 +635,10 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
                         });
                     },
                 );
-                sample.accumulate(ptr, count.get());
-                count.add(k.u(1));
+                pixel_state.push(sample, full);
             },
         );
+        pixel_state.store(ptr, full);
     });
     packed.data = image_data;
     kernel.finish()
@@ -477,9 +646,13 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed) -> Vec<u32> {
 
 // Preserve running means and the variance estimator when a progressive
 // tile resumes on another adapter. The device ABI uses words, never Rust layout.
-fn encode(p: &Pixel, r: &mut [u32; WORDS as usize]) {
+fn encode(p: &Pixel, r: &mut [u32]) {
     r[0] = p.samples;
     r[1] = p.m2.to_bits();
+    if r.len() == 6 {
+        r[2..6].copy_from_slice(&[p.color.0, p.color.1, p.color.2, p.alpha].map(f32::to_bits));
+        return;
+    }
     for (i, v) in [
         (2, p.color),
         (5, p.direct),
@@ -497,9 +670,18 @@ fn encode(p: &Pixel, r: &mut [u32; WORDS as usize]) {
     r[28] = p.object;
     r[29] = p.material;
 }
-fn decode(record: &[u32; WORDS as usize]) -> Pixel {
+fn decode(record: &[u32]) -> Pixel {
     let f = |i: usize| f32::from_bits(record[i]);
     let v = |i: usize| Vec3(f(i), f(i + 1), f(i + 2));
+    if record.len() == 6 {
+        return Pixel {
+            samples: record[0],
+            m2: f(1),
+            color: v(2),
+            alpha: f(5),
+            ..Default::default()
+        };
+    }
     Pixel {
         samples: record[0],
         m2: f(1),
@@ -518,95 +700,118 @@ fn decode(record: &[u32; WORDS as usize]) -> Pixel {
     }
 }
 
-pub(crate) fn render(
-    scene: &Scene,
-    s: &Settings,
-    indices: &[usize],
-    batch: u32,
-    mut progress: impl FnMut(&Film, u32) -> bool,
-) -> Result<Film, String> {
-    let devices = vulkan::Devices::open()?;
-    let count = (s.width * s.height) as usize;
-    let mut pool = super::tiles::Pool::new(count, WORDS as usize, indices, |index, words| {
-        let adapter = devices.get(index)?;
-        let mut packed = Packed::new(scene, s.hardware_ray_tracing && adapter.ray_query())?;
-        let code = program(scene, s, &mut packed);
-        adapter.session(&code, &packed.data, words, &packed.rt)
-    })?;
-    let mut film = Film {
-        width: s.width,
-        height: s.height,
-        pixels: vec![Pixel::default(); count],
-    };
-    let resident = pool.resident(count);
-    let mut end = 0;
-    while end < s.samples {
-        let target = end.saturating_add(batch).min(s.samples);
-        pool.tiles(&mut film.pixels, |worker, start, pixels| {
-            let len = pixels.len() * WORDS as usize;
-            if end > 0 && s.adaptive_threshold > 0. && pixels.iter().all(|p| p.samples < end) {
-                // Counts below the previous target were stopped by the kernel.
-                return Ok(());
-            }
-            if !resident && !worker.fresh {
-                worker.session.write_film(|words| {
-                    if end == 0 {
-                        words[..len].fill(0);
-                    } else {
-                        for (p, r) in pixels
-                            .iter()
-                            .zip(words[..len].as_chunks_mut::<{ WORDS as usize }>().0)
-                        {
+pub(crate) struct Prepared {
+    pool: super::tiles::Pool,
+    words: usize,
+    pub adapters: Vec<(usize, crate::Adapter)>,
+}
+
+impl Prepared {
+    pub fn new(scene: &Scene, s: &Settings, full: bool) -> Result<Self, String> {
+        let devices = vulkan::Devices::open()?;
+        let indices = match s.device {
+            crate::Device::Gpu(i) => vec![i],
+            crate::Device::Auto => vec![0],
+            crate::Device::AllGpus if devices.len() > 0 => (0..devices.len()).collect(),
+            _ => return Err("no Vulkan GPUs available".into()),
+        };
+        let adapters = indices
+            .iter()
+            .map(|&i| Ok((i, devices.get(i)?.info().clone())))
+            .collect::<Result<_, String>>()?;
+        let count = (s.width * s.height) as usize;
+        let pool = super::tiles::Pool::new(count, stride(full), &indices, |index, words| {
+            let adapter = devices.get(index)?;
+            let mut packed =
+                Packed::new(scene, s.hardware_ray_tracing && adapter.ray_query(scene))?;
+            let code = program(scene, s, &mut packed, full);
+            adapter.session(&code, &packed.data, words, &packed.rt)
+        })?;
+        Ok(Self {
+            pool,
+            adapters,
+            words: stride(full),
+        })
+    }
+    pub fn render(
+        &mut self,
+        s: &Settings,
+        batch: u32,
+        mut progress: impl FnMut(&Film, u32) -> bool,
+    ) -> Result<Film, String> {
+        let pool = &mut self.pool;
+        let stride = self.words;
+        let count = (s.width * s.height) as usize;
+        let mut film = Film {
+            width: s.width,
+            height: s.height,
+            pixels: vec![Pixel::default(); count],
+        };
+        let resident = pool.resident(count);
+        let mut end = 0;
+        while end < s.samples {
+            let target = end.saturating_add(batch).min(s.samples);
+            pool.tiles(&mut film.pixels, |worker, start, pixels| {
+                let len = pixels.len() * stride;
+                if end > 0 && s.adaptive_threshold > 0. && pixels.iter().all(|p| p.samples < end) {
+                    // Counts below the previous target were stopped by the kernel.
+                    return Ok(());
+                }
+                worker.session.seed = s.seed;
+                // The first dispatch for a new tile starts from zero on device.
+                if !resident && end > 0 {
+                    worker.session.write_film(|words| {
+                        for (p, r) in pixels.iter().zip(words[..len].chunks_exact_mut(stride)) {
                             encode(p, r);
                         }
-                    }
-                })?;
-            }
-            worker.fresh = false;
-            // For a large adaptive batch, check the device's actual counts
-            // periodically. A converged tile needs no more dispatches even
-            // when render() requests the entire sample budget in one call.
-            let mut current = end;
-            loop {
-                let until = if s.adaptive_threshold > 0. {
-                    current.saturating_add(128).min(target)
-                } else {
-                    target
-                };
-                worker
-                    .session
-                    .advance(start, start + pixels.len() as u32, current, until, 4)?;
-                let mut valid = true;
-                worker.session.read(0..len, |words| {
-                    for (p, r) in pixels
-                        .iter_mut()
-                        .zip(words.as_chunks::<{ WORDS as usize }>().0)
-                    {
-                        *p = decode(r);
-                        valid &= p.samples > 0
-                            && p.samples <= until
-                            && p.color.finite()
-                            && (s.adaptive_threshold > 0. || p.samples == until);
-                    }
-                })?;
-                if !valid {
-                    return Err("GPU returned invalid film data".into());
+                    })?;
                 }
-                current = until;
-                if current == target || pixels.iter().all(|p| p.samples < current) {
-                    break;
+                // For a large adaptive batch, check the device's actual counts
+                // periodically. A converged tile needs no more dispatches even
+                // when render() requests the entire sample budget in one call.
+                let mut current = end;
+                loop {
+                    let until = if s.adaptive_threshold > 0. {
+                        current.saturating_add(128).min(target)
+                    } else {
+                        target
+                    };
+                    worker.session.advance(
+                        start,
+                        start + pixels.len() as u32,
+                        current,
+                        until,
+                        4,
+                    )?;
+                    let mut valid = true;
+                    worker.session.read(0..len, |words| {
+                        for (p, r) in pixels.iter_mut().zip(words.chunks_exact(stride)) {
+                            *p = decode(r);
+                            valid &= p.samples > 0
+                                && p.samples <= until
+                                && p.color.finite()
+                                && (s.adaptive_threshold > 0. || p.samples == until);
+                        }
+                    })?;
+                    if !valid {
+                        return Err("GPU returned invalid film data".into());
+                    }
+                    current = until;
+                    if current == target || pixels.iter().all(|p| p.samples < current) {
+                        break;
+                    }
                 }
+                Ok(())
+            })?;
+            end = target;
+            if !progress(&film, end)
+                || (s.adaptive_threshold > 0.
+                    && end < s.samples
+                    && film.pixels.iter().all(|p| p.samples < end))
+            {
+                break;
             }
-            Ok(())
-        })?;
-        end = target;
-        if !progress(&film, end)
-            || (s.adaptive_threshold > 0.
-                && end < s.samples
-                && film.pixels.iter().all(|p| p.samples < end))
-        {
-            break;
         }
+        Ok(film)
     }
-    Ok(film)
 }

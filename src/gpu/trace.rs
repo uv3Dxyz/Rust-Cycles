@@ -234,7 +234,7 @@ impl<'a> Intersection<'a> {
         let n = normal(obj, ns).unit();
         let n = front.select(n, -n);
         let n = n.dot(ray.d).lt(k.f(0.)).select(n, front.select(ng, -ng));
-        let tangent = sphere.select(local.cross(k.v(Y)), tri.vec(27));
+        let tangent = sphere.select(local.cross(k.v(Y)), interpolate(27));
         let tangent = transform(obj + k.u(21), tangent);
         let tangent = (tangent - n * tangent.dot(n)).unit();
         let uv = sphere.select(

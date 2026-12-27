@@ -70,13 +70,17 @@ fn visibility(
     mut media: Media,
     depth: u32,
     step: f32,
+    skip: usize,
 ) -> Vec3 {
     if !scene.transparent_shadows {
         if end <= 0. {
             return ONE;
         }
-        if scene.occluded(ray, end) {
+        if scene.occluded_except(ray, end, skip) {
             return ZERO;
+        }
+        if scene.volumes.is_empty() && !scene.world.has_medium() {
+            return ONE;
         }
         return media.march(scene, ray, end, step, None).0;
     }
@@ -134,7 +138,7 @@ impl Vertex<'_> {
         let (f, pdf, n) = match self.event {
             Scatter::Surface(hit, bsdf) => {
                 let ng = hit.surface.geometric;
-                if ng.dot(d) * ng.dot(self.ray.d) > 0. {
+                if !scene.volumes.is_empty() && ng.dot(d) * ng.dot(self.ray.d) > 0. {
                     media.cross(scene, hit.id, ng.dot(d) < 0.);
                 }
                 let (f, pdf) = bsdf.eval(-self.ray.d, d);
@@ -155,7 +159,11 @@ impl Vertex<'_> {
             ray.d = (target - ray.o).unit();
             distance = (target - ray.o).length() * (1. - 2e-5) - 2e-5;
         }
-        let tr = visibility(scene, ray, distance, media, self.depth, step);
+        let skip = match self.event {
+            Scatter::Surface(hit, _) if !scene.transparent_shadows => hit.exclude(scene, ray),
+            _ => usize::MAX,
+        };
+        let tr = visibility(scene, ray, distance, media, self.depth, step, skip);
         let weight = if light.delta {
             1.
         } else {
@@ -165,8 +173,15 @@ impl Vertex<'_> {
     }
 }
 
-pub(crate) fn trace(scene: &Scene, settings: &Settings, x: u32, y: u32, index: u32) -> Sample {
-    let mut s = Sampler::new(settings.seed, y * settings.width + x, index);
+pub(crate) fn trace(
+    scene: &Scene,
+    settings: &Settings,
+    x: u32,
+    y: u32,
+    mut s: Sampler,
+    mat: &mut Closure,
+    primary: Option<&crate::primary::Primary>,
+) -> Sample {
     let mut result = Sample::default();
     let Some(mut ray) = scene
         .camera
@@ -175,37 +190,56 @@ pub(crate) fn trace(scene: &Scene, settings: &Settings, x: u32, y: u32, index: u
         return result;
     };
     let mut throughput = ONE;
-    let mut media = Media::at_camera(scene, ray);
+    let has_media = !scene.volumes.is_empty() || scene.world.has_medium();
+    let mut media = if has_media {
+        Media::at_camera(scene, ray)
+    } else {
+        Media::default()
+    };
     let mut volume_bounces = 0;
     let (mut depth, mut transparent) = (0, 0);
     let mut path = RayInfo::<f32>::default();
     let mut previous_pdf = 0.;
     let mut previous_p = ray.o;
     let mut camera_distance = 0.;
+    let mut skip = usize::MAX;
     loop {
         let end = if depth == 0 {
             scene.camera.far - camera_distance
         } else {
             f32::INFINITY
         };
-        let hit = scene.intersect(ray, end, depth == 0);
+        let hit = if depth == 0
+            && transparent == 0
+            && let Some(cache) = primary
+        {
+            cache.intersect(scene, x, y, ray, end)
+        } else {
+            scene.intersect_except(ray, end, depth == 0, skip)
+        };
+        skip = usize::MAX;
         let surface_distance = hit.as_ref().map_or(end, |h| h.distance);
         path.length = surface_distance.min(1e30);
         path.transparent_depth = transparent as f32;
         path.volume_depth = volume_bounces as f32;
-        let (tr, collision, emission) = media.march(
-            scene,
-            ray,
-            surface_distance,
-            settings.volume_step,
-            Some(&mut s),
-        );
-        if depth == 0 {
-            result.emission += throughput * emission;
-        } else if emission != ZERO {
-            result.add(throughput * emission, depth, true, settings);
-        }
-        throughput *= tr;
+        let collision = if has_media {
+            let (tr, collision, emission) = media.march(
+                scene,
+                ray,
+                surface_distance,
+                settings.volume_step,
+                Some(&mut s),
+            );
+            if depth == 0 {
+                result.emission += throughput * emission;
+            } else if emission != ZERO {
+                result.add(throughput * emission, depth, true, settings);
+            }
+            throughput *= tr;
+            collision
+        } else {
+            None
+        };
         if let Some((free_path, medium)) = collision {
             if depth == settings.max_bounces {
                 break;
@@ -253,7 +287,7 @@ pub(crate) fn trace(scene: &Scene, settings: &Settings, x: u32, y: u32, index: u
         } else if let Some(hit) = hit {
             let h = hit.surface;
             let front = h.geometric.dot(ray.d) < 0.;
-            let mat = scene.shader(hit.id).evaluate_path(h, -ray.d, depth, path);
+            scene.shader(hit.id).shade_into(h, -ray.d, depth, path, mat);
             if front || !scene.objects[hit.id].one_sided {
                 if depth == 0 {
                     result.emission += throughput * mat.emission;
@@ -265,7 +299,7 @@ pub(crate) fn trace(scene: &Scene, settings: &Settings, x: u32, y: u32, index: u
             if depth < settings.max_bounces && mat.continuous() {
                 if depth + 1 < settings.max_bounces {
                     result.add(
-                        throughput * scene.photons.gather(&hit, &mat),
+                        throughput * scene.photons.gather(&hit, mat),
                         depth + 1,
                         false,
                         settings,
@@ -276,7 +310,7 @@ pub(crate) fn trace(scene: &Scene, settings: &Settings, x: u32, y: u32, index: u
                     ray,
                     media,
                     depth,
-                    event: Scatter::Surface(&hit, &mat),
+                    event: Scatter::Surface(&hit, mat),
                 };
                 result.add(
                     throughput * v.direct(scene, &mut s, settings.volume_step),
@@ -285,7 +319,18 @@ pub(crate) fn trace(scene: &Scene, settings: &Settings, x: u32, y: u32, index: u
                     settings,
                 );
             }
-            let bounce = mat.sample(-ray.d, &mut s);
+            let bounce = if let Some(exposure) = &scene.exposed_sky
+                && front
+                && depth == 0
+                && exposure.faces[hit.id][hit.face]
+                && settings.max_bounces > 0
+                && settings.clamp_direct <= 0.
+            {
+                result.direct += exposure.sky * mat.sky_response;
+                None
+            } else {
+                mat.sample_path(-ray.d, &mut s, depth == 0 && !scene.transparent_shadows)
+            };
             let pass = bounce.as_ref().is_some_and(|b| b.transparent);
             if depth == 0 {
                 camera_distance += hit.distance;
@@ -318,11 +363,12 @@ pub(crate) fn trace(scene: &Scene, settings: &Settings, x: u32, y: u32, index: u
                 path.glossy_depth += path.glossy * path.reflection;
                 path.transmission_depth += path.transmission;
             }
-            if transmitted {
+            if transmitted && !scene.volumes.is_empty() {
                 media.cross(scene, hit.id, front);
             }
             throughput *= b.weight;
             ray = Ray::spawn(h.p, h.geometric, b.wi, ray.time);
+            skip = hit.exclude(scene, ray);
             if pass {
                 transparent += 1;
                 if transparent > settings.transparent_bounces {

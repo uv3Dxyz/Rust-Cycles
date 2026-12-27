@@ -165,17 +165,24 @@ impl Pixel {
     pub fn variance(&self) -> f32 {
         self.m2.max(0.) / (self.samples.max(2) - 1) as f32
     }
-    fn push(&mut self, s: Sample) {
-        if self.samples == 0 {
-            self.object = s.object;
-            self.material = s.material;
-        }
+    fn push_color(&mut self, c: Vec3, alpha: f32) -> f32 {
         self.samples += 1;
         let f = 1. / self.samples as f32;
-        let c = s.color();
         let delta = c - self.color;
         self.color += delta * f;
         self.m2 += delta.luminance() * (c - self.color).luminance();
+        self.alpha += (alpha - self.alpha) * f;
+        f
+    }
+    fn push(&mut self, s: Sample, full: bool) {
+        if full && self.samples == 0 {
+            self.object = s.object;
+            self.material = s.material;
+        }
+        let f = self.push_color(s.color(), s.alpha);
+        if !full {
+            return;
+        }
         self.direct += (s.direct - self.direct) * f;
         self.indirect += (s.indirect - self.indirect) * f;
         self.emission += (s.emission - self.emission) * f;
@@ -183,7 +190,6 @@ impl Pixel {
         self.normal += (s.normal - self.normal) * f;
         self.albedo += (s.albedo - self.albedo) * f;
         self.depth += (s.depth - self.depth) * f;
-        self.alpha += (s.alpha - self.alpha) * f;
         self.uv += (s.uv - self.uv) * f;
     }
     fn converged(&self, s: &Settings) -> bool {
@@ -293,24 +299,93 @@ impl Film {
     }
 }
 
-/// Render in batches. The callback receives a consistent preview and may stop early.
-pub fn render_progressive(
-    scene: &Scene,
-    settings: &Settings,
-    batch: u32,
-    mut progress: impl FnMut(&Film, u32) -> bool,
-) -> Result<Film, String> {
-    settings.validate()?;
-    scene.camera.validate()?;
-    if batch == 0 {
-        return Err("batch must be positive".into());
+/// A scene and settings prepared for repeated renders. The scene is borrowed
+/// immutably, so device buffers, pipelines and acceleration structures remain
+/// valid until the renderer is dropped. Each invocation starts a new film.
+pub struct Renderer<'a> {
+    scene: &'a Scene,
+    settings: Settings,
+    primary: Option<crate::primary::Primary>,
+    full: bool,
+    #[cfg(feature = "vulkan")]
+    gpu: Option<crate::gpu::kernel::Prepared>,
+}
+impl<'a> Renderer<'a> {
+    pub fn new(scene: &'a Scene, settings: &Settings) -> Result<Self, String> {
+        Self::prepare(scene, settings, true)
     }
-    let indices = settings.devices()?;
-    if !indices.is_empty() {
+    /// Prepare a renderer for combined RGBA, sample count and variance only.
+    /// Other film passes stay at their default values. Use `new` instead
+    /// when denoising or saving auxiliary passes.
+    pub fn combined(scene: &'a Scene, settings: &Settings) -> Result<Self, String> {
+        Self::prepare(scene, settings, false)
+    }
+    fn prepare(scene: &'a Scene, settings: &Settings, full: bool) -> Result<Self, String> {
+        settings.validate()?;
+        scene.camera.validate()?;
+        let mut cpu = settings.device == crate::Device::Cpu;
         #[cfg(feature = "vulkan")]
-        {
+        let gpu = if cpu {
+            None
+        } else {
+            match crate::gpu::kernel::Prepared::new(scene, settings, full) {
+                Ok(gpu) => Some(gpu),
+                Err(e) if settings.device == crate::Device::Auto => {
+                    eprintln!("GPU startup failed ({e}), using CPU");
+                    cpu = true;
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        #[cfg(not(feature = "vulkan"))]
+        if settings.device == crate::Device::Auto {
+            cpu = true;
+        } else if !cpu {
+            return Err("GPU requested in a CPU-only build".into());
+        }
+        let primary = if cpu {
+            crate::primary::Primary::build(scene, settings)
+        } else {
+            None
+        };
+        Ok(Self {
+            scene,
+            settings: settings.clone(),
+            primary,
+            full,
+            #[cfg(feature = "vulkan")]
+            gpu,
+        })
+    }
+    /// Selected Vulkan adapters, or an empty slice for a CPU renderer.
+    pub fn adapters(&self) -> &[(usize, crate::Adapter)] {
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = &self.gpu {
+            return &gpu.adapters;
+        }
+        &[]
+    }
+    pub fn render(&mut self, seed: u32) -> Result<Film, String> {
+        self.render_progressive(seed, self.settings.samples, |_, _| true)
+    }
+    /// Render a new film in batches. Returning false stops at a consistent preview.
+    pub fn render_progressive(
+        &mut self,
+        seed: u32,
+        batch: u32,
+        mut progress: impl FnMut(&Film, u32) -> bool,
+    ) -> Result<Film, String> {
+        if batch == 0 {
+            return Err("batch must be positive".into());
+        }
+        self.settings.seed = seed;
+        let settings = &self.settings;
+        let scene = self.scene;
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = &mut self.gpu {
             let mut started = false;
-            let result = crate::gpu::kernel::render(scene, settings, &indices, batch, |film, n| {
+            let result = gpu.render(settings, batch, |film, n| {
                 started = true;
                 progress(film, n)
             });
@@ -318,39 +393,122 @@ pub fn render_progressive(
                 return result;
             }
             if let Err(e) = result {
-                eprintln!("GPU startup failed ({e}), using CPU");
+                eprintln!("GPU render failed ({e}), using CPU");
             }
+            self.gpu = None;
+            self.primary = crate::primary::Primary::build(scene, settings);
         }
-        #[cfg(not(feature = "vulkan"))]
-        return Err("GPU requested in a CPU-only build".into());
-    }
-    let (width, height) = (settings.width, settings.height);
-    let mut film = Film {
-        width,
-        height,
-        pixels: vec![Pixel::default(); (width * height) as usize],
-    };
-    let mut end = 0;
-    while end < settings.samples {
-        end = end.saturating_add(batch).min(settings.samples);
-        parallel_chunks(&mut film.pixels, settings.threads, 256, |start, pixels| {
-            for (i, p) in pixels.iter_mut().enumerate() {
-                let id = (start + i) as u32;
-                let (x, y) = (id % width, id / width);
-                while p.samples < end && !p.converged(settings) {
-                    p.push(trace(scene, settings, x, y, p.samples));
-                }
+        let primary = &self.primary;
+        let full = self.full;
+        let empty = if scene.volumes.is_empty() && !scene.world.has_medium() {
+            if settings.transparent {
+                Some((ZERO, 0.))
+            } else {
+                scene.world.constant_emission().map(|v| (v, 1.))
             }
+        } else {
+            None
+        };
+        let unlit = primary.as_ref().zip(empty).filter(|_| {
+            !full
+                && scene
+                    .objects
+                    .iter()
+                    .filter(|o| o.camera_visible)
+                    .all(|o| !o.one_sided && scene.shaders[o.shader].coordinate_emission())
         });
-        if !progress(&film, end)
-            || (settings.adaptive_threshold > 0.
-                && end < settings.samples
-                && film.pixels.iter().all(|p| p.converged(settings)))
-        {
-            break;
+        let (width, height) = (settings.width, settings.height);
+        let mut film = Film {
+            width,
+            height,
+            pixels: vec![Pixel::default(); (width * height) as usize],
+        };
+        let mut end = 0;
+        while end < settings.samples {
+            end = end.saturating_add(batch).min(settings.samples);
+            parallel_chunks(&mut film.pixels, settings.threads, 256, |start, pixels| {
+                let mut material = crate::bsdf::Closure::new(ZERO);
+                for (i, p) in pixels.iter_mut().enumerate() {
+                    let id = (start + i) as u32;
+                    let (x, y) = (id % width, id / width);
+                    if let Some((sky, alpha)) = empty
+                        && primary.as_ref().is_some_and(|cache| cache.empty(x, y))
+                    {
+                        // Every point in this pixel's footprint misses. A uniform
+                        // background has an exact mean and zero variance at any budget.
+                        p.color = sky;
+                        if full {
+                            p.environment = sky;
+                        }
+                        p.alpha = alpha;
+                        p.samples = if settings.adaptive_threshold > 0. {
+                            end.min(
+                                settings
+                                    .adaptive_min_samples
+                                    .max(4)
+                                    .min(settings.samples)
+                                    .next_multiple_of(4),
+                            )
+                        } else {
+                            end
+                        };
+                        continue;
+                    }
+                    let sampler = crate::sampling::PixelSampler::new(settings.seed, id);
+                    if let Some((cache, sky)) = unlit {
+                        while p.samples < end && !p.converged(settings) {
+                            let ray = scene.camera.ray(
+                                x,
+                                y,
+                                width,
+                                height,
+                                &mut sampler.sample(p.samples),
+                            );
+                            let (c, a) = ray.map_or((ZERO, 0.), |r| {
+                                cache.emission(scene, x, y, r).map_or(sky, |c| (c, 1.))
+                            });
+                            p.push_color(c, a);
+                        }
+                        continue;
+                    }
+                    while p.samples < end && !p.converged(settings) {
+                        p.push(
+                            trace(
+                                scene,
+                                settings,
+                                x,
+                                y,
+                                sampler.sample(p.samples),
+                                &mut material,
+                                primary.as_ref(),
+                            ),
+                            full,
+                        );
+                    }
+                }
+            });
+            if !progress(&film, end)
+                || (settings.adaptive_threshold > 0.
+                    && end < settings.samples
+                    && film.pixels.iter().all(|p| p.converged(settings)))
+            {
+                break;
+            }
         }
+        Ok(film)
     }
-    Ok(film)
+}
+/// Render in batches. The callback receives a consistent preview and may stop early.
+pub fn render_progressive(
+    scene: &Scene,
+    settings: &Settings,
+    batch: u32,
+    progress: impl FnMut(&Film, u32) -> bool,
+) -> Result<Film, String> {
+    if batch == 0 {
+        return Err("batch must be positive".into());
+    }
+    Renderer::new(scene, settings)?.render_progressive(settings.seed, batch, progress)
 }
 pub fn render(scene: &Scene, settings: &Settings) -> Result<Film, String> {
     render_progressive(scene, settings, settings.samples, |_, _| true)

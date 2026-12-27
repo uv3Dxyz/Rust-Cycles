@@ -10,6 +10,12 @@ pub enum Light {
         position: Vec3,
         power: Vec3,
     },
+    /// Isotropic point light with a finite emitting radius, in scene units.
+    Sphere {
+        position: Vec3,
+        power: Vec3,
+        radius: f32,
+    },
     Sun {
         direction: Vec3,
         irradiance: Vec3,
@@ -97,7 +103,15 @@ impl SceneBuilder {
             emitters.push(Emitter::Shape(i));
         }
         let env = Environment::new(&self.world);
-        let env_id = if env.cdf.total() > 0. {
+        // A constant sky is sampled efficiently by the BSDF continuation.
+        // Keep explicit sampling for directional skies and volume scattering.
+        let sample_sky = !env.uniform
+            || self.world.has_medium()
+            || self
+                .objects
+                .iter()
+                .any(|o| self.shaders[o.shader].has_medium());
+        let env_id = if sample_sky && env.cdf.total() > 0. {
             let id = emitters.len();
             emitters.push(Emitter::World);
             weights.push(env.cdf.total());
@@ -107,7 +121,9 @@ impl SceneBuilder {
         };
         for &light in &self.lights {
             let strength = match light {
-                Light::Point { power, .. } | Light::Spot { power, .. } => power,
+                Light::Point { power, .. }
+                | Light::Sphere { power, .. }
+                | Light::Spot { power, .. } => power,
                 Light::Sun { irradiance, .. } => irradiance * 4. * PI,
             };
             if strength.luminance() > 0. {
@@ -121,7 +137,13 @@ impl SceneBuilder {
             .enumerate()
             .filter_map(|(i, obj)| self.shaders[obj.shader].has_medium().then_some(i))
             .collect();
+        let exposed_sky = self
+            .world
+            .constant_emission()
+            .filter(|_| !self.world.has_medium())
+            .and_then(|sky| exposed(&self.objects, &self.shaders, sky));
         let mut scene = Scene {
+            exposed_sky,
             transparent_shadows: self
                 .objects
                 .iter()
@@ -155,6 +177,7 @@ pub(crate) enum Emitter {
     Analytic(Light),
 }
 pub struct Scene {
+    pub(crate) exposed_sky: Option<Exposure>,
     pub(crate) transparent_shadows: bool,
     pub(crate) photons: crate::caustics::PhotonMap,
     pub(crate) volumes: Vec<usize>,
@@ -169,6 +192,50 @@ pub struct Scene {
     env: Environment,
     env_id: Option<usize>,
 }
+pub(crate) struct Exposure {
+    pub sky: Vec3,
+    pub faces: Vec<Vec<bool>>,
+}
+// A flat face whose plane supports the entire scene cannot be occluded in
+// its outward hemisphere. Keep the general tracer for the reverse side,
+// non-supporting faces, non-rigid scenes and larger triangle counts.
+fn exposed(objects: &[Instance], shaders: &[Shader], sky: Vec3) -> Option<Exposure> {
+    let mut faces = Vec::new();
+    let mut ranges = Vec::new();
+    for obj in objects {
+        let mesh = obj.geometry.mesh.as_ref()?;
+        if faces.len() + mesh.tris.len() > 1024
+            || obj.motion != ZERO
+            || !shaders[obj.shader].simple_dielectric()
+        {
+            return None;
+        }
+        let start = faces.len();
+        for t in &mesh.tris {
+            let p = t.v.map(|v| obj.transform.point(v.position));
+            let n = obj.inverse.transpose_vector(t.ng);
+            faces.push((p, n, t.v.iter().all(|v| v.normal == ZERO)));
+        }
+        ranges.push(start..faces.len());
+    }
+    let test = |(p, n, flat): &([Vec3; 3], Vec3, bool)| {
+        let support = p[0].dot(*n);
+        *flat
+            && p.iter().all(|v| v.dot(*n) == support)
+            && faces
+                .iter()
+                .all(|(points, _, _)| points.iter().all(|v| v.dot(*n) <= support))
+    };
+    let flags: Vec<Vec<bool>> = ranges
+        .into_iter()
+        .map(|r| faces[r].iter().map(test).collect())
+        .collect();
+    flags
+        .iter()
+        .flatten()
+        .any(|&v| v)
+        .then_some(Exposure { sky, faces: flags })
+}
 pub(crate) struct LightSample {
     pub wi: Vec3,
     pub distance: f32,
@@ -178,8 +245,18 @@ pub(crate) struct LightSample {
 }
 pub(crate) struct Hit<'a> {
     pub id: usize,
+    pub face: usize,
     pub surface: Surface<'a>,
     pub distance: f32,
+}
+impl Hit<'_> {
+    pub fn exclude(&self, scene: &Scene, ray: Ray) -> usize {
+        if scene.objects[self.id].escapes(self.face, ray) {
+            self.id
+        } else {
+            usize::MAX
+        }
+    }
 }
 pub(crate) const W: usize = 128;
 pub(crate) const H: usize = 64;
@@ -243,19 +320,36 @@ impl Scene {
         self.objects.len()
     }
     pub(crate) fn occluded(&self, ray: Ray, end: f32) -> bool {
-        self.tree
-            .any(ray, end, |i| self.objects[i].occludes(ray, end))
+        self.occluded_except(ray, end, usize::MAX)
+    }
+    pub(crate) fn occluded_except(&self, ray: Ray, end: f32, skip: usize) -> bool {
+        self.tree.any(ray, end, |i| {
+            i != skip && self.objects[i].occludes(ray, end)
+        })
     }
     pub(crate) fn intersect(&self, ray: Ray, end: f32, camera: bool) -> Option<Hit<'_>> {
+        self.intersect_except(ray, end, camera, usize::MAX)
+    }
+    pub(crate) fn intersect_except(
+        &self,
+        ray: Ray,
+        end: f32,
+        camera: bool,
+        skip: usize,
+    ) -> Option<Hit<'_>> {
         let (distance, (id, surface)) = self.tree.closest(ray, end, |i, end| {
             let obj = &self.objects[i];
-            if camera && !obj.camera_visible {
+            if i == skip || (camera && !obj.camera_visible) {
                 return None;
             }
             obj.intersect(ray, end).map(|(t, h)| (t, (i, h)))
         })?;
         Some(Hit {
             id,
+            face: match surface {
+                LocalHit::Triangle(i, ..) => i,
+                LocalHit::Sphere(_) => usize::MAX,
+            },
             surface: self.objects[id].surface(surface, ray.time),
             distance,
         })
@@ -284,7 +378,8 @@ impl Scene {
         if self.emitters.is_empty() {
             return None;
         }
-        let index = self.weights.pick(s.uniform());
+        let primary = depth == 0 && !self.transparent_shadows;
+        let index = self.weights.pick(s.direct(primary, 0));
         let prob = self.weights.probability(index);
         let (wi, distance, radiance, pdf, delta) = match self.emitters[index] {
             Emitter::World => {
@@ -314,6 +409,30 @@ impl Scene {
                     h.area_pdf * d.dot(d) / cosine.abs(),
                     false,
                 )
+            }
+            Emitter::Analytic(Light::Sphere {
+                position,
+                power,
+                radius,
+            }) => {
+                let delta = position - p;
+                let d2 = delta.dot(delta);
+                let r2 = radius * radius;
+                // Sample the solid angle subtended by the lamp. Fold its PDF
+                // into radiance since BSDF rays cannot hit analytic lights.
+                let (wi, distance, scale) = if d2 > r2 {
+                    let sin2 = r2 / d2;
+                    let denom = 1. + (1. - sin2).sqrt();
+                    let cos = 1. - s.direct(primary, 1) * sin2 / denom;
+                    let wi = polar(cos, TAU * s.direct(primary, 2)).local_to_world(delta.unit());
+                    let chord = (r2 - d2 * (1. - cos * cos)).max(0.).sqrt();
+                    (wi, d2.sqrt() * cos - chord, 1. / (TAU * d2 * denom))
+                } else {
+                    let wi = polar(1. - 2. * s.direct(primary, 1), TAU * s.direct(primary, 2));
+                    let proj = delta.dot(wi);
+                    (wi, proj + (r2 - d2 + proj * proj).sqrt(), 1. / (PI * r2))
+                };
+                (wi, distance, power * scale, 1., true)
             }
             Emitter::Analytic(Light::Sun {
                 direction,
@@ -362,5 +481,59 @@ impl Scene {
             pdf: prob * pdf,
             delta,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preintegrated_sky_requires_unobstructed_front_hemisphere() {
+        let xml = r#"<cycles>
+            <camera width="1" height="1" type="orthographic" ortho_scale="1"/>
+            <background color="1"/>
+            <shader name="m"><principled_bsdf base_color=".4 .6 .8" roughness=".53" ior="1.45"/></shader>
+            <mesh shader="m" P="-1 -1 3 -1 1 3 1 1 3 1 -1 3" verts="0 1 2 3" nverts="4"/>
+        </cycles>"#;
+        let (mut scene, mut s) = crate::parse_scene(xml, ".").unwrap();
+        assert_eq!(scene.exposed_sky.as_ref().unwrap().sky, ONE);
+        s.samples = 1;
+        let integrated = crate::render(&scene, &s).unwrap().pixels()[0].color;
+        scene.exposed_sky = None;
+        s.samples = 16384;
+        let sampled = crate::render(&scene, &s).unwrap().pixels()[0].color;
+        assert!(
+            (integrated - sampled).length() < 0.01,
+            "{integrated:?} {sampled:?}"
+        );
+        let occluded = xml.replace(
+            "</cycles>",
+            r#"<mesh shader="m" P="-1 -1 2 -1 1 2 1 1 2" verts="0 1 2" nverts="3"/></cycles>"#,
+        );
+        let masks = crate::parse_scene(&occluded, ".")
+            .unwrap()
+            .0
+            .exposed_sky
+            .unwrap()
+            .faces;
+        assert_eq!(masks[0], [false, false]);
+        assert_eq!(masks[1], [true]);
+    }
+    #[test]
+    fn sphere_light_sample_ends_on_surface() {
+        let mut b = SceneBuilder::default();
+        b.lights.push(Light::Sphere {
+            position: ZERO,
+            power: ONE,
+            radius: 1.,
+        });
+        let scene = b.build();
+        for p in [ZERO, X * 0.5, Z * 3.] {
+            for i in 0..64 {
+                let ls = scene.light(p, 0., 0, &mut Sampler::new(1, 1, i)).unwrap();
+                assert!(((p + ls.wi * ls.distance).length() - 1.).abs() < 1e-5);
+                assert!(ls.radiance.finite() && ls.radiance.peak() > 0.);
+            }
+        }
     }
 }

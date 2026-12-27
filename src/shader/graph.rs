@@ -235,23 +235,14 @@ impl<'a> Graph<'a> {
                 if port == "fac" {
                     Value::Channel(brick, 1)
                 } else {
-                    let blend = Value::into_input(Value::Function(
-                        Function::Blend(Blend::Mix),
+                    // The tint and mortar channels share one lattice lookup.
+                    Value::BrickColor(
+                        brick,
                         [
                             get(&["color1"], ONE * 0.8)?,
                             get(&["color2"], ONE * 0.2)?,
-                            Value::into_input(Value::Channel(brick.clone(), 0)),
-                        ],
-                        false,
-                    ));
-                    Value::Function(
-                        Function::Blend(Blend::Mix),
-                        [
-                            blend,
                             get(&["mortar"], ZERO)?,
-                            Value::into_input(Value::Channel(brick, 1)),
                         ],
-                        false,
                     )
                 }
             }
@@ -266,13 +257,26 @@ impl<'a> Graph<'a> {
                 };
                 Value::Checker(coord(Coord::Local)?, a, b, scale()?)
             }
-            "noise_texture" => Value::Noise(
-                coord(Coord::Local)?,
-                scale()?,
-                (e.float("detail", 2.)? as u32).min(12),
-                e.float("roughness", 0.5)?.clamp(0., 1.),
-                port == "color",
-            ),
+            "noise_texture" => {
+                let dimensions = e.int("dimensions", 3)? as usize;
+                if !(1..=4).contains(&dimensions) {
+                    return Err("noise dimensions must be in 1..=4".into());
+                }
+                Value::Noise(noise::Noise {
+                    dimensions,
+                    color: port == "color",
+                    normalize: e.flag("normalize", true)?,
+                    inputs: [
+                        coord(Coord::Local)?,
+                        get(&["w"], ZERO)?,
+                        scale()?,
+                        get(&["detail"], ONE * 2.)?,
+                        get(&["roughness"], ONE * 0.5)?,
+                        get(&["lacunarity"], ONE * 2.)?,
+                        get(&["distortion"], ZERO)?,
+                    ],
+                })
+            }
             "voronoi_texture" => Value::Voronoi(coord(Coord::Local)?, scale()?),
             "wave_texture" => {
                 let rings = e.get("wave_type") == Some("rings");
@@ -308,13 +312,20 @@ impl<'a> Graph<'a> {
                 let offset = if matches!(&*dist,Value::Constant(v) if *v==ZERO) {
                     dist
                 } else {
-                    let noise = Value::into_input(Value::Noise(
-                        p.clone(),
-                        get(&["detail_scale"], ONE)?,
-                        (e.float("detail", 2.)? as u32).min(12),
-                        e.float("detail_roughness", 0.5)?.clamp(0., 1.),
-                        false,
-                    ));
+                    let noise = Value::into_input(Value::Noise(noise::Noise {
+                        dimensions: 3,
+                        color: false,
+                        normalize: true,
+                        inputs: [
+                            p.clone(),
+                            constant(ZERO),
+                            get(&["detail_scale"], ONE)?,
+                            get(&["detail"], ONE * 2.)?,
+                            get(&["detail_roughness"], ONE * 0.5)?,
+                            constant(ONE * 2.),
+                            constant(ZERO),
+                        ],
+                    }));
                     let centered = Value::into_input(Value::Math(
                         Math::Subtract,
                         noise,
@@ -750,6 +761,17 @@ impl<'a> Graph<'a> {
                 ))
             }),
             "normal_map" => Value::Normal(
+                match e
+                    .get("space")
+                    .unwrap_or("tangent")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "tangent" => NormalSpace::Tangent,
+                    "object" => NormalSpace::Object,
+                    "world" => NormalSpace::World,
+                    s => return Err(format!("invalid normal map space '{s}'")),
+                },
                 get(&["color"], Vec3(0.5, 0.5, 1.))?,
                 get(&["strength"], ONE)?,
             ),
@@ -879,6 +901,7 @@ impl<'a> Graph<'a> {
                 Node::Emission(get(&["color"], ONE)?, get(&["strength"], ONE)?)
             }
             "principled_bsdf" => Node::Principled {
+                multi_ggx: e.get("distribution") != Some("ggx"),
                 anisotropy: stretch(0.)?,
                 base: get(&["base_color", "basecolor", "color"], ONE * 0.8)?,
                 rough: rough(0.5)?,

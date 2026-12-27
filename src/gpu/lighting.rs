@@ -55,7 +55,14 @@ pub fn light<'a>(
     depth: E<'a>,
 ) -> LightSample<'a> {
     let k = p.k;
-    let index = choose(k.u(scene.lights), scene.light_count, rng.next());
+    let draw = |dim| {
+        if source.transparent_shadows {
+            rng.next()
+        } else {
+            rng.direct(scene.direct, depth, dim)
+        }
+    };
+    let index = choose(k.u(scene.lights), scene.light_count, draw(0));
     let light = (k.u(scene.lights) + index * k.u(2)).word(1);
     let kind = light.word(0);
     let probability = light.read(1);
@@ -124,6 +131,38 @@ pub fn light<'a>(
     if source
         .emitters
         .iter()
+        .any(|e| matches!(e, Emitter::Analytic(Light::Sphere { .. })))
+    {
+        k.when(kind.eq(k.u(6)), || {
+            let delta = position - p;
+            let d2 = delta.dot(delta);
+            let r2 = angle.sq();
+            let u = draw(1);
+            let phi = draw(2) * k.f(TAU);
+            k.branch(
+                d2.gt(r2),
+                || {
+                    let sin2 = r2 / d2;
+                    let denom = k.f(1.) + (k.f(1.) - sin2).sqrt();
+                    let cos = k.f(1.) - u * sin2 / denom;
+                    wi.set(rotate(polar(cos, phi), delta.unit()));
+                    let chord = (r2 - d2 * (k.f(1.) - cos.sq())).max(k.f(0.)).sqrt();
+                    distance.set(d2.sqrt() * cos - chord);
+                    energy.set(power / (k.f(TAU) * d2 * denom));
+                },
+                || {
+                    let dir = polar(k.f(1.) - k.f(2.) * u, phi);
+                    let proj = delta.dot(dir);
+                    wi.set(dir);
+                    distance.set(proj + (r2 - d2 + proj.sq()).sqrt());
+                    energy.set(power / (k.f(PI) * r2));
+                },
+            );
+        });
+    }
+    if source
+        .emitters
+        .iter()
         .any(|e| matches!(e, Emitter::Analytic(Light::Sun { .. })))
     {
         k.when(kind.eq(k.u(3)), || {
@@ -137,7 +176,7 @@ pub fn light<'a>(
         .iter()
         .any(|e| matches!(e, Emitter::Shape(_)))
     {
-        k.when(kind.ge(k.u(4)), || {
+        k.when(kind.eq(k.u(4)).or(kind.eq(k.u(5))), || {
             let pos = position + motion * time;
             let target = pos.var();
             let norm = n.var();
@@ -205,6 +244,6 @@ pub fn light<'a>(
         distance: distance.get(),
         energy: energy.get(),
         pdf: probability * density.get(),
-        delta: kind.gt(k.u(0)).and(kind.lt(k.u(4))),
+        delta: kind.gt(k.u(0)).and(kind.lt(k.u(4))).or(kind.eq(k.u(6))),
     }
 }

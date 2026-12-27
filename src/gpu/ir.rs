@@ -196,7 +196,7 @@ impl Kernel {
             on_hit(
                 t,
                 addr.word(0),
-                addr.word(1) + primitive * self.u(30),
+                addr.word(1) + primitive * self.u(super::pack::TRIANGLE_WORDS),
                 self.expr(Op::CompositeExtract, FLOAT, &[bary.id, 0]),
                 self.expr(Op::CompositeExtract, FLOAT, &[bary.id, 1]),
             );
@@ -250,7 +250,7 @@ impl Kernel {
         let (array, block, pointer, params, params_ptr, input_ptr, signature, entry) =
             (24, 25, 26, 27, 28, 29, 30, 31);
         write(Op::Decorate, &[array, Decor::ArrayStride as u32, 4]);
-        for (structure, count) in [(block, 1), (params, 3)] {
+        for (structure, count) in [(block, 1), (params, 5)] {
             write(Op::Decorate, &[structure, Decor::Block as u32]);
             for i in 0..count {
                 write(
@@ -283,7 +283,7 @@ impl Kernel {
         }
         write(Op::TypeRuntimeArray, &[array, UINT]);
         write(Op::TypeStruct, &[block, array]);
-        write(Op::TypeStruct, &[params, UINT, UINT, UINT]);
+        write(Op::TypeStruct, &[params, UINT, UINT, UINT, UINT, UINT]);
         for (ptr, storage, ty) in [
             (pointer, Storage::StorageBuffer, block),
             (DATA_PTR, Storage::StorageBuffer, UINT),
@@ -571,6 +571,9 @@ impl<'a> E<'a> {
     }
     pub fn xor(self, b: Self) -> Self {
         self.binary(Op::BitwiseXor, b, UINT)
+    }
+    pub fn bitand(self, b: Self) -> Self {
+        self.binary(Op::BitwiseAnd, b, UINT)
     }
     pub fn shr(self, b: Self) -> Self {
         self.binary(Op::ShiftRightLogical, b, UINT)

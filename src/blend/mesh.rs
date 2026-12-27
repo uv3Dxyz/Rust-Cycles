@@ -5,13 +5,27 @@ use crate::*;
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) type Parts = Vec<(usize, Arc<Geometry>)>;
+// AttributeSingle shares one value over an entire domain. Keep the
+// distinction explicit so a truncated array is never interpreted as a scalar.
+#[derive(Clone, Copy)]
+struct Attribute<'a> {
+    values: Record<'a>,
+    single: bool,
+}
+impl Attribute<'_> {
+    fn index(self, i: usize) -> usize {
+        if self.single { 0 } else { i }
+    }
+}
 #[derive(Default)]
 struct Layers<'a> {
-    positions: Option<Record<'a>>,
-    indices: Option<Record<'a>>,
-    uv: Option<Record<'a>>,
-    material: Option<Record<'a>>,
-    sharp: Option<Record<'a>>,
+    positions: Option<Attribute<'a>>,
+    indices: Option<Attribute<'a>>,
+    uv: Option<Attribute<'a>>,
+    material: Option<Attribute<'a>>,
+    sharp: Option<Attribute<'a>>,
+    edges: Option<Attribute<'a>>,
+    crease: Option<Attribute<'a>>,
     verts: Option<Record<'a>>,
     loops: Option<Record<'a>>,
     faces: Option<Record<'a>>,
@@ -24,19 +38,28 @@ fn layers<'a>(m: Record<'a>) -> Layers<'a> {
         ..Default::default()
     };
     let selected = m.text("active_uv_map_attribute");
-    let mut add = |name: &str, domain: i32, ty: i32, block: Record<'a>| match (domain, name, ty) {
-        (0, "position", _) => out.positions = Some(block),
-        (0, _, 0) => out.verts = Some(block),
-        (2, "material_index", _) => out.material = Some(block),
-        (2, "sharp_face", _) => out.sharp = Some(block),
-        (2, _, 25) => out.faces = Some(block),
-        (3, ".corner_vert", _) => out.indices = Some(block),
-        (3, _, 26) => out.loops = Some(block),
-        (3, _, 16 | 49) if out.uv.is_none() || name == selected => out.uv = Some(block),
-        _ => (),
+    let mut add = |name: &str, domain: i32, ty: i32, block: Record<'a>, single: bool| {
+        let attr = Some(Attribute {
+            values: block,
+            single,
+        });
+        match (domain, name, ty) {
+            (0, "position", _) => out.positions = attr,
+            (0, _, 0) => out.verts = Some(block),
+            (1, ".edge_verts", _) | (1, _, 3) => out.edges = attr,
+            (1, "crease_edge", _) => out.crease = attr,
+            (2, "material_index", _) => out.material = attr,
+            (2, "sharp_face", _) => out.sharp = attr,
+            (2, _, 25) => out.faces = Some(block),
+            (3, ".corner_vert", _) => out.indices = attr,
+            (3, _, 26) => out.loops = Some(block),
+            (3, _, 16 | 49) if out.uv.is_none() || name == selected => out.uv = attr,
+            _ => (),
+        }
     };
     for (domain, keys) in [
         (0, ["vert_data", "vdata"]),
+        (1, ["edge_data", "edata"]),
         (2, ["face_data", "pdata"]),
         (3, ["corner_data", "ldata"]),
     ] {
@@ -49,7 +72,13 @@ fn layers<'a>(m: Record<'a>) -> Layers<'a> {
         for i in 0..list.len() {
             let Some(l) = list.at(i) else { continue };
             if let Some(data) = l.link("data") {
-                add(&l.text("name"), domain, l.int("type").unwrap_or(-1), data);
+                add(
+                    &l.text("name"),
+                    domain,
+                    l.int("type").unwrap_or(-1),
+                    data,
+                    false,
+                );
             }
         }
     }
@@ -59,13 +88,23 @@ fn layers<'a>(m: Record<'a>) -> Layers<'a> {
     {
         for i in 0..attrs.len() {
             let Some(a) = attrs.at(i) else { continue };
-            if let Some(data) = a.link("data").and_then(|r| r.link("data")) {
+            if let Some(storage) = a.link("data")
+                && let Some(data) = storage.link("data")
+            {
+                let single =
+                    storage.kind() == "AttributeSingle" || storage.int("is_single") == Some(1);
                 let ty = if a.int("data_type") == Some(6) {
                     49
                 } else {
                     -1
                 };
-                add(&a.text("name"), a.int("domain").unwrap_or(-1), ty, data);
+                add(
+                    &a.text("name"),
+                    a.int("domain").unwrap_or(-1),
+                    ty,
+                    data,
+                    single,
+                );
             }
         }
     }
@@ -78,7 +117,7 @@ fn count(m: Record, names: &[&str]) -> Res<usize> {
     }
     Ok(n as usize)
 }
-pub(super) fn read(m: Record, subdivision: &[bool]) -> Res<Parts> {
+pub(super) fn read(m: Record, subdivision: &[crate::loader::Subdivision]) -> Res<Parts> {
     let nv = count(m, &["totvert", "verts_num"])?;
     let nf = count(m, &["totpoly", "faces_num"])?;
     let nc = count(m, &["totloop", "corners_num"])?;
@@ -91,10 +130,13 @@ pub(super) fn read(m: Record, subdivision: &[bool]) -> Res<Parts> {
         .link("poly_offset_indices")
         .or_else(|| m.link("face_offset_indices"));
     let mut points = vec![];
+    // Generated coordinates belong to the entire undeformed mesh. Splitting
+    // faces by material must not rescale the texture on each part.
+    let mut texture_bounds = crate::bvh::Bounds::default();
     for i in 0..nv {
         let p = if let Some(b) = data.positions {
             let get = |j| {
-                doc.float_at(b.bytes, 3 * i + j)
+                doc.float_at(b.values.bytes, 3 * b.index(i) + j)
                     .ok_or("invalid mesh position")
             };
             Vec3(get(0)?, get(1)?, get(2)?)
@@ -105,6 +147,7 @@ pub(super) fn read(m: Record, subdivision: &[bool]) -> Res<Parts> {
                 .ok_or("missing MVert or position attribute")?;
             Vec3(x, y, z)
         };
+        texture_bounds.grow(p);
         points.push(p);
     }
     let mut faces = vec![];
@@ -131,25 +174,27 @@ pub(super) fn read(m: Record, subdivision: &[bool]) -> Res<Parts> {
         let (start, end) = (start as usize, end as usize);
         let slot = data
             .material
-            .and_then(|b| doc.int_at(b.bytes, i))
+            .and_then(|b| doc.int_at(b.values.bytes, b.index(i)))
             .or_else(|| poly?.int("mat_nr"))
             .unwrap_or(0);
         let smooth = data
             .sharp
-            .and_then(|b| b.bytes.get(i))
+            .and_then(|b| b.values.bytes.get(b.index(i)))
             .map(|&v| v == 0)
             .or_else(|| Some(poly?.int("flag")? & 1 != 0))
             .unwrap_or(true);
         for j in start..end {
             let index = data
                 .indices
-                .and_then(|b| doc.int_at(b.bytes, j))
+                .and_then(|b| doc.int_at(b.values.bytes, b.index(j)))
                 .or_else(|| data.loops?.at(j)?.int("v"))
                 .ok_or("missing corner vertex attribute")? as usize;
             if index >= nv {
                 return Err("vertex index out of bounds".into());
             }
-            let uv = if let Some(b) = data.uv {
+            let uv = if let Some(attr) = data.uv {
+                let j = attr.index(j);
+                let b = attr.values;
                 let [u, v] = if b.kind() == "MLoopUV" {
                     b.at(j)
                         .and_then(|r| r.array("uv"))
@@ -168,8 +213,39 @@ pub(super) fn read(m: Record, subdivision: &[bool]) -> Res<Parts> {
         }
         faces.push((start, end, (slot.max(0) as usize, smooth)));
     }
+    let mut creases = std::collections::BTreeSet::new();
+    if !subdivision.is_empty()
+        && let Some(edges) = data.edges
+    {
+        for i in 0..count(m, &["totedge", "edges_num"])? {
+            let j = edges.index(i);
+            let edge = edges.values.at(j);
+            let hard = if let Some(attr) = data.crease {
+                doc.float_at(attr.values.bytes, attr.index(i))
+                    .is_some_and(|x| x >= 1.)
+            } else {
+                edge.and_then(|e| e.int("crease")) == Some(255)
+            };
+            if !hard {
+                continue;
+            }
+            let endpoint = |index: usize| {
+                if edges.values.kind() == "MEdge" {
+                    edge.and_then(|e| e.int(["v1", "v2"][index]))
+                } else {
+                    doc.int_at(edges.values.bytes, 2 * j + index)
+                }
+            };
+            let a = endpoint(0).ok_or("missing crease vertex")? as usize;
+            let b = endpoint(1).ok_or("missing crease vertex")? as usize;
+            if a >= nv || b >= nv {
+                return Err("invalid crease vertex".into());
+            }
+            creases.insert((a.min(b), a.max(b)));
+        }
+    }
     for &mode in subdivision {
-        crate::loader::refine(&mut points, &mut corners, &mut faces, mode)?;
+        crate::loader::refine(&mut points, &mut corners, &mut faces, mode, &mut creases)?;
     }
     let mut normals = vec![ZERO; points.len()];
     let mut face_normals = Vec::with_capacity(faces.len());
@@ -180,8 +256,14 @@ pub(super) fn read(m: Record, subdivision: &[bool]) -> Res<Parts> {
             n + (points[w[0].0] - p).cross(points[w[1].0] - p)
         });
         if smooth {
-            for &(id, _) in face {
-                normals[id] += normal;
+            let unit = normal.unit();
+            for (i, &(id, _)) in face.iter().enumerate() {
+                let edge = |j: usize| (points[face[j % face.len()].0] - points[id]).unit();
+                let angle = edge(i + face.len() - 1)
+                    .dot(edge(i + 1))
+                    .clamp(-1., 1.)
+                    .acos();
+                normals[id] += unit * angle;
             }
         }
         face_normals.push(normal);
@@ -206,7 +288,12 @@ pub(super) fn read(m: Record, subdivision: &[bool]) -> Res<Parts> {
     }
     batches
         .into_iter()
-        .map(|(slot, tris)| Ok((slot, Geometry::triangles(tris)?)))
+        .map(|(slot, tris)| {
+            Ok((
+                slot,
+                Geometry::triangles_with_bounds(tris, Some(texture_bounds))?,
+            ))
+        })
         .collect()
 }
 

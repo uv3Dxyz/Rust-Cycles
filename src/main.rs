@@ -1,6 +1,6 @@
 use rust_cycles::{
-    BakePass, BlendOptions, Device, Pass, View, adapters, bake, blend_scenes, load,
-    load_blend_with, parse_scene, render_progressive,
+    BakePass, BlendOptions, Device, Pass, Renderer, View, adapters, bake, blend_scenes, load,
+    load_blend_with, parse_scene,
 };
 use std::{env, path::PathBuf, process::ExitCode, time::Instant};
 
@@ -242,45 +242,53 @@ fn run() -> Result<(), String> {
     }
     s.transparent |= transparent;
     s.device = device;
-    if device != Device::Cpu {
-        let list = adapters();
-        if device == Device::Auto {
-            device = if list.as_ref().is_ok_and(|v| !v.is_empty()) {
-                Device::Gpu(0)
-            } else {
-                Device::Cpu
-            };
+    s.hardware_ray_tracing = hardware;
+    let denoise =
+        denoise.unwrap_or(demo && baking.is_none()) && matches!(pass, Pass::Combined | Pass::All);
+    let mut renderer = if baking.is_none() {
+        Some(if pass == Pass::Combined && !denoise {
+            Renderer::combined(&scene, &s)?
+        } else {
+            Renderer::new(&scene, &s)?
+        })
+    } else {
+        None
+    };
+    let selected = if let Some(r) = &renderer {
+        r.adapters().to_vec()
+    } else {
+        // Baking has a separate UV kernel and device setup.
+        match device {
+            Device::Cpu => Vec::new(),
+            Device::Auto => adapters()
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .take(1)
+                .collect(),
+            Device::Gpu(i) => vec![(
+                i,
+                adapters()?
+                    .into_iter()
+                    .nth(i)
+                    .ok_or_else(|| format!("GPU {i} unavailable. Use --list-devices."))?,
+            )],
+            Device::AllGpus => adapters()?.into_iter().enumerate().collect(),
         }
-        if matches!(device, Device::Gpu(_) | Device::AllGpus) {
-            let list = list?;
-            let indices = if let Device::Gpu(i) = device {
-                vec![i]
-            } else {
-                (0..list.len()).collect()
-            };
-            for i in indices {
-                let a = list
-                    .get(i)
-                    .ok_or_else(|| format!("GPU {i} unavailable. Use --list-devices."))?;
-                eprintln!(
-                    "GPU:{i} {} (Vulkan{})",
-                    a.name,
-                    if a.ray_query
-                        && hardware
-                        && matches!(baking, None | Some(BakePass::AmbientOcclusion))
-                    {
-                        ", ray queries enabled"
-                    } else {
-                        ", compute"
-                    }
-                );
-            }
-        }
-    }
-    if device == Device::Cpu {
+    };
+    if selected.is_empty() {
         eprintln!("CPU");
     }
-    s.hardware_ray_tracing = hardware;
+    for (i, a) in selected {
+        let mode =
+            if a.ray_query && hardware && matches!(baking, None | Some(BakePass::AmbientOcclusion))
+            {
+                ", ray queries enabled"
+            } else {
+                ", compute"
+            };
+        eprintln!("GPU:{i} {} (Vulkan{mode})", a.name);
+    }
     eprintln!(
         "{} objects, {} x {}, {} spp",
         scene.object_count(),
@@ -291,16 +299,20 @@ fn run() -> Result<(), String> {
     let mut film = if let Some(mode) = baking {
         bake(&scene, &s, object.unwrap_or(0), mode)?
     } else {
-        render_progressive(&scene, &s, batch, |_, n| {
-            eprintln!(
-                "{n}/{} samples ({:.2}s)",
-                s.samples,
-                timer.elapsed().as_secs_f32()
-            );
-            true
-        })?
+        renderer
+            .as_mut()
+            .unwrap()
+            .render_progressive(s.seed, batch, |_, n| {
+                eprintln!(
+                    "{n}/{} samples ({:.2}s)",
+                    s.samples,
+                    timer.elapsed().as_secs_f32()
+                );
+                true
+            })?
     };
-    if denoise.unwrap_or(demo && baking.is_none()) && matches!(pass, Pass::Combined | Pass::All) {
+    drop(renderer);
+    if denoise {
         film.denoise_on(s.device)?;
     }
     film.save(&output, pass, view, s.exposure)
@@ -314,7 +326,9 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 fn main() -> ExitCode {
-    match run() {
+    let result = run();
+    rust_cycles::clear_gpu_cache();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("cycles: {e}");

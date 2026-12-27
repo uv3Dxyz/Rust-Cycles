@@ -9,13 +9,25 @@ use std::{
 
 // lookup3's integer avalanche on float bits. Keep wraparound explicit so
 // debug builds, release builds and SPIR-V have identical random values.
-trait Word: Copy {
+pub(super) trait Word: Copy {
+    fn times(self, b: Self) -> Self;
+    fn low31(self) -> Self;
+    fn shift13(self) -> Self;
     fn plus(self, b: Self) -> Self;
     fn minus(self, b: Self) -> Self;
     fn xor(self, b: Self) -> Self;
     fn rot(self, n: u32) -> Self;
 }
 impl Word for u32 {
+    fn times(self, b: Self) -> Self {
+        self.wrapping_mul(b)
+    }
+    fn low31(self) -> Self {
+        self & 0x7fff_ffff
+    }
+    fn shift13(self) -> Self {
+        self >> 13
+    }
     fn plus(self, b: Self) -> Self {
         self.wrapping_add(b)
     }
@@ -31,6 +43,15 @@ impl Word for u32 {
 }
 #[cfg(feature = "vulkan")]
 impl Word for crate::gpu::ir::E<'_> {
+    fn times(self, b: Self) -> Self {
+        self * b
+    }
+    fn low31(self) -> Self {
+        self.modulo(self.k.u(1 << 31))
+    }
+    fn shift13(self) -> Self {
+        self.shr(self.k.u(13))
+    }
     fn plus(self, b: Self) -> Self {
         self + b
     }
@@ -44,7 +65,16 @@ impl Word for crate::gpu::ir::E<'_> {
         self.rotate_left(n)
     }
 }
-fn avalanche<W: Word>(input: &[W], num: impl Fn(u32) -> W) -> W {
+// Match the lattice tint in Cycles kernel/svm/brick.h (Blender Foundation,
+// Apache-2.0). Both backends use unsigned arithmetic modulo 2^32.
+fn brick_tint<W: Word>(key: W, num: impl Fn(u32) -> W) -> W {
+    let seed = key.plus(num(1013)).low31();
+    let x = seed.xor(seed.shift13());
+    let polynomial = x.times(x).times(num(60493)).plus(num(19990303));
+    polynomial.times(x).plus(num(1376312589)).low31()
+}
+#[inline(always)]
+pub(super) fn avalanche<W: Word>(input: &[W], num: impl Fn(u32) -> W) -> W {
     let init = num(0xdeadbeef + 4 * input.len() as u32 + 13);
     let [mut a, mut b, mut c] = [init; 3];
     for key in input.chunks(3) {
@@ -78,7 +108,10 @@ pub(super) trait Scalar:
     + Neg<Output = Self>
 {
     fn num(self, n: f32) -> Self;
+    #[cfg(any(test, feature = "vulkan"))]
+    fn gradient_index(input: &[Self], mask: u32) -> Self;
     fn white(input: &[Self]) -> Self;
+    fn brick(row: Self, col: Self) -> Self;
     fn below(self, b: Self, yes: Self, no: Self) -> Self;
     fn equal(self, b: Self, yes: Self, no: Self) -> Self;
     fn abs(self) -> Self;
@@ -131,6 +164,16 @@ macro_rules! builtins{
         pub(super) enum Unary{$($name),*}
         impl Scalar for f32{
             fn num(self,n:f32)->Self{n}
+            #[cfg(any(test,feature="vulkan"))]
+            fn gradient_index(input:&[Self],mask:u32)->Self{
+                let mut words=[0;4];
+                for (i,&v) in input.iter().enumerate(){words[i]=v as i32 as u32;}
+                (avalanche(&words[..input.len()], |v| v)&mask) as f32
+            }
+            fn brick(row:Self,col:Self)->Self{
+                let key=(row as i64 as u32)<<16 | (col as i64 as u32 & 0xffff);
+                brick_tint(key,|v| v) as f32 * (1. / 2147483648.)
+            }
             fn white(input:&[Self])->Self{
                 let mut bits=[0;5];
                 for (b,x) in bits.iter_mut().zip(input){*b=x.to_bits();}
@@ -148,6 +191,21 @@ macro_rules! builtins{
         #[cfg(feature="vulkan")]
         impl Scalar for crate::gpu::ir::E<'_>{
             fn num(self,n:f32)->Self{self.k.f(n)}
+            fn gradient_index(input:&[Self],mask:u32)->Self{
+                let k=input[0].k;
+                let words=input.iter().map(|&v|{
+                    let mag=v.abs().uint();
+                    v.lt(k.f(0.)).select(k.u(0)-mag,mag)
+                }).collect::<Vec<_>>();
+                avalanche(&words,|v| k.u(v)).modulo(k.u(mask+1)).float()
+            }
+            fn brick(row:Self,col:Self)->Self{
+                let k=row.k;
+                // Wrap negative indices before converting to unsigned SPIR-V values.
+                let low=|v:Self| (v*k.f(1./65536.)).frac()*k.f(65536.);
+                let key=low(row).uint()*k.u(65536)+low(col).uint();
+                brick_tint(key,|v|k.u(v)).float()*k.f(1./2147483648.)
+            }
             fn white(input:&[Self])->Self{
                 let k=input[0].k;
                 let bits=input.iter().map(|x|x.to_bits()).collect::<Vec<_>>();
@@ -165,6 +223,14 @@ macro_rules! builtins{
     }
 }
 builtins!(Tan:tan,Asin:asin,Acos:acos,Atan:atan,Log:ln,Trunc:trunc,Exp:exp,Sinh:sinh,Cosh:cosh,Tanh:tanh,Ceil:ceil,Sin:sin,Cos:cos);
+
+#[test]
+fn brick_colors_wrap_negative_coordinates() {
+    assert_eq!(f32::brick(0., 0.), 0.26325065);
+    assert_eq!(f32::brick(1., 2.), 0.29385397);
+    assert_eq!(f32::brick(-1., -1.), f32::brick(65535., 65535.));
+    assert_eq!(f32::brick(-1., -1.), 0.6202922);
+}
 
 macro_rules! operations{
     ($ty:ident,$($name:ident=>$label:literal),*)=>{
@@ -384,7 +450,7 @@ fn extra<S: Scalar>(op: Extra, a: [S; 3], b: [S; 3], c: [S; 3]) -> [S; 3] {
             Mad => x * y + z,
             PingPong => {
                 let p = y.abs();
-                p - (((x + p).div0(p + p)).fraction() * (p + p) - p).abs()
+                (((x + p).div0(p + p)).fraction() * (p + p) - p).abs()
             }
             SmoothMin | SmoothMax => {
                 let h = (z - (x - y).abs()).maximum(zero).div0(z.maximum(zero));
@@ -590,7 +656,7 @@ impl Function {
                 let y = a[1] * scale;
                 let row = (y / h).floor();
                 let periodic = |freq: u32, yes: S, no: S| {
-                    if freq == 0 {
+                    if *offset_freq == 0 || *squash_freq == 0 {
                         no
                     } else {
                         (row / f(freq as f32)).fraction().equal(zero, yes, no)
@@ -604,8 +670,7 @@ impl Function {
                 let dist = u.minimum(w - u).minimum(v.minimum(h - v));
                 let fade = (mortar - dist).div0(mortar * smooth);
                 let mask = dist.below(mortar, smooth.equal(zero, one, ease(fade.sat())), zero);
-                let hash = ((col * f(0.1031) + row * f(0.11369)).fraction() + f(0.13)) * f(19.19);
-                [((hash * hash).fraction() + bias).sat(), mask, zero]
+                [(S::brick(row, col) + bias).sat(), mask, zero]
             }
             Self::Blend(mode) => mix_mode(*mode, a, b, lum(c).sat()),
             Self::Mix {

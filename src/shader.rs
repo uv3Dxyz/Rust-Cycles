@@ -1,9 +1,11 @@
 use crate::{bsdf::*, geometry::Surface, math::*, texture::Image};
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
+mod ggx;
 #[cfg(feature = "vulkan")]
 pub(crate) mod gpu;
 mod graph;
+mod noise;
 mod ops;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,27 +79,6 @@ fn lattice(x: i32, y: i32, z: i32) -> f32 {
         ^ (z as u32).wrapping_mul(0x05491333);
     let v = (v ^ (v >> 16)).wrapping_mul(0x846ca68b);
     (v ^ (v >> 16)) as f32 / u32::MAX as f32
-}
-fn noise(p: Vec3) -> f32 {
-    let base = p.map(f32::floor);
-    let x = base.0 as i32;
-    let y = base.1 as i32;
-    let z = base.2 as i32;
-    let t = (p - base).map(|a| a * a * (3. - 2. * a));
-    let lerp = |a: f32, b: f32, s: f32| a + (b - a) * s;
-    let row = |j, k| lerp(lattice(x, j, k), lattice(x.wrapping_add(1), j, k), t.0);
-    let layer = |k| lerp(row(y, k), row(y.wrapping_add(1), k), t.1);
-    lerp(layer(z), layer(z.wrapping_add(1)), t.2)
-}
-fn fractal(mut p: Vec3, detail: u32, rough: f32) -> f32 {
-    let (mut value, mut weight, mut sum) = (0., 1., 0.);
-    for _ in 0..=detail {
-        value += weight * noise(p);
-        sum += weight;
-        weight *= rough;
-        p = p * 2.;
-    }
-    value / sum
 }
 fn voronoi(p: Vec3) -> f32 {
     let cell = p.map(f32::floor);
@@ -198,6 +179,12 @@ enum Math {
     Scale,
 }
 type Input = Arc<Value>;
+#[derive(Clone, Copy)]
+enum NormalSpace {
+    Tangent,
+    Object,
+    World,
+}
 enum Value {
     Function(ops::Function, [Input; 3], bool),
     Constant(Vec3),
@@ -205,12 +192,13 @@ enum Value {
     Image(Arc<Image>, Input, crate::texture::Sampling),
     Sky(Vec3, f32),
     Checker(Input, Input, Input, Input),
-    Noise(Input, Input, u32, f32, bool),
+    BrickColor(Input, [Input; 3]),
+    Noise(noise::Noise),
     Voronoi(Input, Input),
     Mapping(Input, Transform),
     Math(Math, Input, Input, bool),
     Fresnel(Input),
-    Normal(Input, Input),
+    Normal(NormalSpace, Input, Input),
     Bump(Input, Input),
     Channel(Input, usize),
     Combine(Input, Input, Input),
@@ -219,6 +207,29 @@ fn constant(v: Vec3) -> Input {
     Arc::new(Value::Constant(v))
 }
 impl Value {
+    // Unlit camera hits can skip the shading frame if no input reads it.
+    // Bound the walk even for complex graphs with shared subexpressions.
+    fn coordinates_only(&self, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let mut check = |v: &Input| v.coordinates_only(budget);
+        match self {
+            Self::Constant(_)
+            | Self::Sky(..)
+            | Self::Coord(Coord::Generated | Coord::Uv | Coord::Local | Coord::Position) => true,
+            Self::Function(_, args, _) => args.iter().all(check),
+            Self::BrickColor(v, args) => check(v) && args.iter().all(check),
+            Self::Noise(noise) => noise.inputs.iter().all(check),
+            Self::Math(_, a, b, _) | Self::Voronoi(a, b) => check(a) && check(b),
+            Self::Mapping(v, _) | Self::Channel(v, _) | Self::Image(_, v, _) => check(v),
+            Self::Combine(a, b, c) => check(a) && check(b) && check(c),
+            Self::Checker(v, a, b, s) => check(v) && check(a) && check(b) && check(s),
+            _ => false,
+        }
+    }
+
     /// Fold only operations whose result depends exclusively on their inputs.
     /// In particular a constant height or normal map can still depend on the
     /// surface frame. Never evaluate such nodes in a dummy frame.
@@ -226,10 +237,10 @@ impl Value {
         let fixed = |arg: &Input| matches!(arg.as_ref(), Self::Constant(_));
         let pure = match &self {
             Self::Function(_, args, _) => args.iter().all(fixed),
-            Self::Math(_, a, b, _) | Self::Noise(a, b, ..) | Self::Voronoi(a, b) => {
-                fixed(a) && fixed(b)
-            }
+            Self::Noise(noise) => noise.inputs.iter().all(fixed),
+            Self::Math(_, a, b, _) | Self::Voronoi(a, b) => fixed(a) && fixed(b),
             Self::Mapping(v, _) | Self::Channel(v, _) => fixed(v),
+            Self::BrickColor(v, args) => fixed(v) && args.iter().all(fixed),
             Self::Combine(a, b, c) => fixed(a) && fixed(b) && fixed(c),
             Self::Checker(a, b, c, d) => fixed(a) && fixed(b) && fixed(c) && fixed(d),
             _ => false,
@@ -286,23 +297,20 @@ impl Value {
                     + Vec3(1., 0.78, 0.55) * (glow.powf(70. / haze) * 0.8 + glow.powf(4500.) * 9.);
                 sky.mix(Vec3(0.15, 0.125, 0.105), (-d.1 * 12.).clamp(0., 1.))
             }
+            Self::BrickColor(brick, colors) => {
+                let [a, b, mortar] = colors.each_ref().map(|v| v.eval(c));
+                let factors = brick.eval(c);
+                a.mix(b, factors.0).mix(mortar, factors.1)
+            }
             Self::Checker(v, a, b, scale) => {
-                let q = (v.eval(c) * scale.scalar(c)).map(f32::floor);
+                let q = ((v.eval(c) * scale.scalar(c) + ONE * 1e-6) * 0.999999).map(f32::floor);
                 if (q.0 + q.1 + q.2).rem_euclid(2.) < 1. {
                     a.eval(c)
                 } else {
                     b.eval(c)
                 }
             }
-            Self::Noise(v, scale, detail, r, color) => {
-                let p = v.eval(c) * scale.scalar(c);
-                let f = |v| fractal(v, *detail, *r);
-                if *color {
-                    Vec3(f(p), f(p + Y * 13.), f(p - X * 59.))
-                } else {
-                    ONE * f(p)
-                }
-            }
+            Self::Noise(noise) => noise.eval(c),
             Self::Voronoi(v, scale) => ONE * voronoi(v.eval(c) * scale.scalar(c)),
             Self::Mapping(v, m) => m.point(v.eval(c)),
             Self::Function(op, args, clamp) => {
@@ -377,9 +385,24 @@ impl Value {
                     h.tangent * derivative(h.tangent, X) + bitangent * derivative(bitangent, Y);
                 (h.normal - gradient * distance.scalar(c)).unit()
             }
-            Self::Normal(v, strength) => {
+            Self::Normal(space, v, strength) => {
                 let n = v.eval(c) * 2. - ONE;
-                let mapped = h.tangent * n.0 + h.normal.cross(h.tangent) * n.1 + h.normal * n.2;
+                let mapped = match space {
+                    NormalSpace::Tangent => {
+                        let mirror = h.space.map_or(1., |(inv, _)| inv.determinant().signum());
+                        let tangent = if c.front { h.tangent } else { -h.tangent };
+                        tangent * n.0 + h.normal.cross(h.tangent) * (mirror * n.1) + h.normal * n.2
+                    }
+                    NormalSpace::World | NormalSpace::Object => {
+                        let v = if matches!(space, NormalSpace::Object) {
+                            h.space.map_or(n, |(inv, _)| inv.transpose_vector(n))
+                        } else {
+                            n
+                        }
+                        .unit();
+                        if c.front { v } else { -v }
+                    }
+                };
                 h.normal.mix(mapped, strength.scalar(c)).unit()
             }
             Self::Channel(v, i) => ONE * v.eval(c)[*i],
@@ -419,6 +442,7 @@ enum Node {
         coat: Input,
         coat_roughness: Input,
         specular: Input,
+        multi_ggx: bool,
     },
     Mix(Option<Input>, Box<Node>, Box<Node>),
 }
@@ -532,6 +556,7 @@ impl Node {
                     Kind::Glossy {
                         micro: micro(r, *dist),
                         f0: Some(f),
+                        dielectric_eta: None,
                     },
                     ONE * w,
                 );
@@ -555,6 +580,7 @@ impl Node {
                     Kind::Glossy {
                         micro: micro(r, *dist),
                         f0: None,
+                        dielectric_eta: None,
                     },
                     a,
                 );
@@ -580,12 +606,13 @@ impl Node {
                 sheen,
                 coat_roughness,
                 specular,
+                multi_ggx,
                 ..
             } => {
                 let alpha = alpha.scalar(c).clamp(0., 1.);
                 out.add(Kind::Transparent, ONE * (w * (1. - alpha)));
                 let w = w * alpha;
-                let base = base.eval(c).max(ZERO).min(ONE);
+                let base = base.eval(c).max(ZERO);
                 let metal = metal.scalar(c).clamp(0., 1.);
                 let trans = transmission.scalar(c).clamp(0., 1.);
                 let ior = ior.scalar(c).max(0.001);
@@ -610,30 +637,52 @@ impl Node {
                     Kind::Glossy {
                         micro: micro(coat_roughness, Distribution::Ggx),
                         f0: Some(ONE * coat_f0),
+                        dielectric_eta: Some(1. / index),
                     },
                     coat_tint.eval(c) * (coat * w),
                 );
                 let w = w * (1. - coat * coat_f0);
                 let opaque = (1. - metal) * (1. - trans);
+                let [falloff, scale, darkening, integral] =
+                    ggx::lookup(m.alpha.sqrt(), c.surface.normal.dot(c.wo), f0);
+                let (scale, darkening) = if *multi_ggx {
+                    (scale, darkening)
+                } else {
+                    (1., 1.)
+                };
+                let tint = spec_tint.eval(c).max(ZERO);
+                let layer = (tint * f0).min(ONE).mix(ONE, falloff).peak() * darkening;
                 out.add(
                     Kind::Diffuse {
                         rough: 0.,
                         transmit: false,
                     },
-                    base * (opaque * (1. - f0) * w),
+                    base * (opaque * (1. - layer) * w),
                 );
-                if opaque + metal > 0. {
-                    let spec =
-                        (spec_tint.eval(c) * (opaque * f0) + base * metal) / (opaque + metal);
+                let dielectric = if f0 > 0. { opaque * scale } else { 0. };
+                out.sky_response = base * (1. - layer) + ONE * (dielectric * integral);
+                if dielectric + metal > 0. {
+                    let spec = ((tint * f0).min(ONE) * dielectric + base.min(ONE) * metal)
+                        / (dielectric + metal);
+                    let r = f0.sqrt();
+                    let eta = ((1. - r) / (1. + r)).max(1e-5);
                     out.add(
                         Kind::Glossy {
                             micro: m,
                             f0: Some(spec),
+                            dielectric_eta: (metal == 0.).then_some(if ior < 1. {
+                                1. / eta
+                            } else {
+                                eta
+                            }),
                         },
-                        ONE * ((opaque + metal) * w),
+                        ONE * ((dielectric + metal) * w),
                     );
                 }
-                out.add(glass(ior, m, false), base * ((1. - metal) * trans * w));
+                out.add(
+                    glass(ior, m, false),
+                    base.min(ONE) * ((1. - metal) * trans * w),
+                );
             }
         }
     }
@@ -772,8 +821,84 @@ impl Shader {
         }
     }
     pub(crate) fn emitted(&self, h: Surface, wo: Vec3, depth: u32) -> Vec3 {
-        self.constant_emission()
-            .unwrap_or_else(|| self.evaluate(h, wo, depth).emission.max(ZERO))
+        if let Some(color) = self.constant_emission() {
+            return color;
+        }
+        if let Node::Emission(color, strength) = &self.root {
+            let front = h.geometric.dot(wo) >= 0.;
+            let surface = if front {
+                h
+            } else {
+                Surface {
+                    normal: -h.normal,
+                    ..h
+                }
+            };
+            let context = Context {
+                surface,
+                wo,
+                depth,
+                front,
+                path: RayInfo::default(),
+            };
+            return (color.eval(&context) * strength.scalar(&context)).max(ZERO);
+        }
+        self.evaluate(h, wo, depth).emission.max(ZERO)
+    }
+    pub(crate) fn emission_only(&self) -> bool {
+        matches!(self.root, Node::Emission(..)) && self.normal.is_none()
+    }
+    // The preintegrated GGX response applies only to opaque isotropic
+    // dielectrics with untinted Fresnel and no additional layers.
+    pub(crate) fn simple_dielectric(&self) -> bool {
+        let Node::Principled {
+            metal,
+            transmission,
+            alpha,
+            sheen,
+            coat,
+            spec_tint,
+            ior,
+            anisotropy,
+            ..
+        } = &self.root
+        else {
+            return false;
+        };
+        let zero = |x: &Input| matches!(**x,Value::Constant(v) if v==ZERO);
+        self.normal.is_none()
+            && !self.emissive()
+            && !self.has_medium()
+            && zero(metal)
+            && zero(transmission)
+            && zero(coat)
+            && sheen.is_none()
+            && anisotropy.as_ref().is_none_or(|(a, _)| zero(a))
+            && matches!(**ior,Value::Constant(v) if v.luminance()>=1.)
+            && matches!(**alpha,Value::Constant(v) if v==ONE)
+            && matches!(**spec_tint,Value::Constant(v) if v==ONE)
+    }
+    fn lambertian(&self) -> bool {
+        matches!(&self.root, Node::Diffuse(_,rough,_) if matches!(&**rough, Value::Constant(r) if *r == ZERO))
+    }
+    pub(crate) fn coordinate_emission(&self) -> bool {
+        let mut budget = 256;
+        self.emission_only()
+            && matches!(&self.root, Node::Emission(color, strength)
+            if color.coordinates_only(&mut budget) && strength.coordinates_only(&mut budget))
+    }
+    pub(crate) fn camera_emission(&self, surface: Surface) -> Vec3 {
+        let Node::Emission(color, strength) = &self.root else {
+            unreachable!()
+        };
+        let c = Context {
+            surface,
+            path: RayInfo::default(),
+            wo: ZERO,
+            front: true,
+            depth: 0,
+        };
+        color.eval(&c) * strength.scalar(&c)
     }
     pub(crate) fn emissive(&self) -> bool {
         self.root.emissive()
@@ -783,11 +908,23 @@ impl Shader {
     }
     pub(crate) fn evaluate_path(
         &self,
-        mut h: Surface,
+        h: Surface,
         wo: Vec3,
         depth: u32,
         path: RayInfo<f32>,
     ) -> Closure {
+        let mut out = Closure::new(h.normal);
+        self.shade_into(h, wo, depth, path, &mut out);
+        out
+    }
+    pub(crate) fn shade_into(
+        &self,
+        mut h: Surface,
+        wo: Vec3,
+        depth: u32,
+        path: RayInfo<f32>,
+        out: &mut Closure,
+    ) {
         let front = h.geometric.dot(wo) >= 0.;
         if !front {
             h.normal = -h.normal;
@@ -800,12 +937,15 @@ impl Shader {
             path,
         };
         let mut n = self.normal.as_ref().map_or(h.normal, |v| v.eval(&c).unit());
-        if n.dot(wo) <= 0. {
-            n = if front { h.geometric } else { -h.geometric };
+        let ng = if front { h.geometric } else { -h.geometric };
+        if n.dot(wo) <= 0. && (n == ZERO || self.normal.is_none() || !self.lambertian()) {
+            n = ng;
         }
-        let mut out = Closure::new(n);
-        self.root.shade(&c, 1., &mut out);
-        out
+        out.reset(n, ng);
+        if self.normal.is_some() && n != h.normal {
+            out.smooth_normal = Some(h.normal);
+        }
+        self.root.shade(&c, 1., out);
     }
     pub(crate) fn background(&self, d: Vec3, depth: u32) -> Vec3 {
         self.background_path(d, depth, RayInfo::default())

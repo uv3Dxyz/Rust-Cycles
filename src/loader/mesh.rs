@@ -1,5 +1,6 @@
 use crate::{geometry::*, math::*, xml::*};
 use std::{collections::BTreeMap, f32::consts::TAU, path::Path, sync::Arc};
+type Creases = std::collections::BTreeSet<(usize, usize)>;
 
 fn triples(s: &str) -> Result<Vec<Vec3>, String> {
     let v = floats(s)?;
@@ -23,15 +24,24 @@ struct Polygons {
     faces: Vec<Vec<Corner>>,
 }
 
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+pub(crate) struct Subdivision {
+    pub smooth: bool,
+    pub corners: bool,
+    pub smooth_uv: bool,
+    pub limit: bool,
+}
+
 /// Subdivide the entire mesh before splitting by material. The children of a
 /// face retain its material and shading flags, including across UV seams.
 pub(crate) fn refine<T: Copy>(
     points: &mut Vec<Vec3>,
     corners: &mut Vec<(usize, Vec3)>,
     faces: &mut Vec<(usize, usize, T)>,
-    smooth: bool,
+    mode: Subdivision,
+    creases: &mut Creases,
 ) -> Result<(), String> {
-    let polys = Polygons {
+    let mut polys = Polygons {
         points: std::mem::take(points),
         faces: faces
             .iter()
@@ -46,8 +56,43 @@ pub(crate) fn refine<T: Copy>(
                     .collect()
             })
             .collect(),
+    };
+    // UV seams form their own boundaries. Keep the face ordering identical
+    // while refining that topology independently of the position indices.
+    let uv = if mode.smooth && mode.smooth_uv && corners.iter().any(|c| c.1 != ZERO) {
+        let mut unique = BTreeMap::new();
+        let mut points = Vec::new();
+        let faces = polys
+            .faces
+            .iter()
+            .map(|face| {
+                face.iter()
+                    .map(|c| {
+                        let key = (c.id, c.uv.0.to_bits(), c.uv.1.to_bits());
+                        let id = *unique.entry(key).or_insert_with(|| {
+                            points.push(c.uv);
+                            points.len() - 1
+                        });
+                        Corner {
+                            id,
+                            ..Default::default()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Some(Polygons { points, faces }.subdivide(true, true, mode.limit, &mut Creases::new())?)
+    } else {
+        None
+    };
+    polys = polys.subdivide(mode.smooth, mode.corners, mode.limit, creases)?;
+    if let Some(uv) = uv {
+        for (face, tex) in polys.faces.iter_mut().zip(uv.faces) {
+            for (p, t) in face.iter_mut().zip(tex) {
+                p.uv = uv.points[t.id];
+            }
+        }
     }
-    .subdivide(smooth)?;
     *points = polys.points;
     corners.clear();
     let parents = std::mem::take(faces);
@@ -174,7 +219,13 @@ impl Polygons {
         Ok(Self { points, faces })
     }
 
-    fn subdivide(self, smooth: bool) -> Result<Self, String> {
+    fn subdivide(
+        self,
+        smooth: bool,
+        corners: bool,
+        limit: bool,
+        creases: &mut Creases,
+    ) -> Result<Self, String> {
         #[derive(Default)]
         struct Edge {
             index: usize,
@@ -201,10 +252,19 @@ impl Polygons {
                 adjacent[c.id].0 += center;
             }
         }
+        let parent = std::mem::take(creases);
+        let mut sharp = vec![0usize; n];
         for (&(a, b), e) in &mut edges {
             let sum = self.points[a] + self.points[b];
             e.index = points.len();
-            points.push(if smooth && e.count == 2 {
+            let hard = parent.contains(&(a, b));
+            if hard {
+                creases.insert((a, e.index));
+                creases.insert((b, e.index));
+                sharp[a] += 1;
+                sharp[b] += 1;
+            }
+            points.push(if smooth && !hard && e.count == 2 {
                 (sum + e.sum) * 0.25
             } else {
                 sum * 0.5
@@ -213,7 +273,7 @@ impl Polygons {
                 let (_, r, boundary, count, n_bound) = &mut adjacent[i];
                 *count += 1;
                 *r += sum * 0.5;
-                if e.count == 1 {
+                if e.count == 1 || hard {
                     *boundary += self.points[j];
                     *n_bound += 1;
                 }
@@ -224,8 +284,9 @@ impl Polygons {
                 let p = self.points[i];
                 let k = valence as f32;
                 points[i] = match borders {
+                    2 if (corners || sharp[i] == 2) && valence == 2 => p,
                     2 => (p * 6. + b) * 0.125,
-                    0 if valence >= 3 => ((f + r * 2.) / k + p * (k - 3.)) / k,
+                    0 | 1 if valence >= 3 => ((f + r * 2.) / k + p * (k - 3.)) / k,
                     _ => p,
                 };
             }
@@ -252,7 +313,61 @@ impl Polygons {
                 ]);
             }
         }
-        Ok(Self { points, faces })
+        let mut mesh = Self { points, faces };
+        if limit {
+            mesh.project_limit(corners, creases);
+        }
+        Ok(mesh)
+    }
+
+    // All refined faces are quads. The Catmull-Clark limit stencil has
+    // weights n² at the center, 4 per first neighbor and 1 per diagonal.
+    fn project_limit(&mut self, corners: bool, creases: &Creases) {
+        #[derive(Default, Clone)]
+        struct Ring {
+            faces: usize,
+            neighbors: Vec3,
+            diagonal: Vec3,
+            boundary: Vec3,
+            borders: usize,
+            sharp: usize,
+        }
+        let mut rings = vec![Ring::default(); self.points.len()];
+        let mut edges = BTreeMap::new();
+        for face in &self.faces {
+            for i in 0..4 {
+                let a = face[i].id;
+                let b = face[(i + 1) % 4].id;
+                *edges.entry((a.min(b), a.max(b))).or_insert(0usize) += 1;
+                rings[a].faces += 1;
+                rings[a].neighbors += self.points[b];
+                rings[a].diagonal += self.points[face[(i + 2) % 4].id];
+            }
+        }
+        for ((a, b), count) in edges {
+            let hard = creases.contains(&(a, b));
+            if hard {
+                rings[a].sharp += 1;
+                rings[b].sharp += 1;
+            }
+            if count == 1 || hard {
+                rings[a].boundary += self.points[b];
+                rings[b].boundary += self.points[a];
+                rings[a].borders += 1;
+                rings[b].borders += 1;
+            }
+        }
+        for (p, ring) in self.points.iter_mut().zip(rings) {
+            let n = ring.faces as f32;
+            *p = match ring.borders {
+                2 if (corners || ring.sharp == 2) && ring.faces == 1 => *p,
+                2 => (*p * 4. + ring.boundary) / 6.,
+                0 if ring.faces >= 3 => {
+                    (*p * (n * n) + ring.neighbors * 4. + ring.diagonal) / (n * (n + 5.))
+                }
+                _ => *p,
+            }
+        }
     }
 
     fn finish(self, smooth: bool) -> Result<Arc<Geometry>, String> {
@@ -304,7 +419,7 @@ pub(super) fn read(e: &Element, base: &Path, smooth: bool) -> Result<Arc<Geometr
         return Err("subdivision level exceeds 6".into());
     }
     for _ in 0..levels {
-        polys = polys.subdivide(cc)?;
+        polys = polys.subdivide(cc, false, false, &mut Creases::new())?;
     }
     polys.finish(smooth)
 }
@@ -346,4 +461,62 @@ pub(super) fn lathe(e: &Element) -> Result<Arc<Geometry>, String> {
             [[a, b, c], [a, c, d]]
         })
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sharp_edges_propagate_and_pin_boundary_corner() {
+        let mut p = vec![ZERO, X, X + Y, Y];
+        let mut c: Vec<_> = (0..4).map(|i| (i, ZERO)).collect();
+        let mut f = vec![(0, 4, 0)];
+        let mut edges = Creases::from([(0, 1), (0, 3)]);
+        for level in 0..2 {
+            refine(
+                &mut p,
+                &mut c,
+                &mut f,
+                Subdivision {
+                    smooth: true,
+                    corners: false,
+                    smooth_uv: false,
+                    limit: level == 1,
+                },
+                &mut edges,
+            )
+            .unwrap();
+        }
+        assert_eq!(edges.len(), 8);
+        assert_eq!(p[0], ZERO);
+        assert!(p[2].0 < 1. && p[2].1 < 1.);
+    }
+    #[test]
+    fn smooth_uv_follows_limit_surface_and_keeps_corners() {
+        let mut p = vec![ZERO, X, X * 4., Y, X + Y, X * 4. + Y];
+        let mut c: Vec<_> = [0, 1, 4, 3, 1, 2, 5, 4].map(|i| (i, p[i])).into();
+        let mut f = vec![(0, 4, 1), (4, 8, 2)];
+        refine(
+            &mut p,
+            &mut c,
+            &mut f,
+            Subdivision {
+                smooth: true,
+                corners: true,
+                smooth_uv: true,
+                limit: true,
+            },
+            &mut Creases::new(),
+        )
+        .unwrap();
+        assert_eq!(p[0], ZERO);
+        assert!((p[1].0 - 4. / 3.).abs() < 1e-6);
+        for (i, uv) in c {
+            assert_eq!(p[i], uv);
+        }
+        assert_eq!(
+            f.iter().map(|t| t.2).collect::<Vec<_>>(),
+            [1, 1, 1, 1, 2, 2, 2, 2]
+        );
+    }
 }

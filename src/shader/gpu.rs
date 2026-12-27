@@ -1,6 +1,6 @@
 //! Lower the same shader graph used by CPU rendering into the Vulkan kernel.
 //! Material graphs are specialized at scene upload. No source shader frontend.
-use super::{Coord, Distribution, Image, Math, Node, Shader, Value};
+use super::{Coord, Distribution, Image, Math, Node, NormalSpace, Shader, Value};
 use crate::{
     gpu::{bsdf::*, ir::*, pack::vector, trace::Hit},
     math::*,
@@ -19,6 +19,7 @@ pub(crate) struct Inputs<'a> {
     pub path: super::RayInfo<E<'a>>,
 }
 pub(crate) struct Compiler<'a> {
+    pub ggx: Option<u32>,
     pub data: &'a mut Vec<u32>,
     pub images: HashMap<*const Image, u32>,
 }
@@ -32,6 +33,7 @@ struct Lobe<'a> {
     beck: bool,
 }
 struct Material<'a> {
+    sky_response: E<'a>,
     holdout: E<'a>,
     lobes: Vec<Lobe<'a>>,
     emission: E<'a>,
@@ -55,38 +57,23 @@ fn lattice<'a>(q: E<'a>, channel: usize) -> E<'a> {
     let v = v.xor(v.shr(k.u(16))) * k.u(0x846ca68b);
     v.xor(v.shr(k.u(16))).float() * k.f(1. / u32::MAX as f32)
 }
-fn fractal(p: E, detail: u32, rough: f32) -> E {
-    let k = p.k;
-    let (sum, weight, scale, i) = (k.f(0.).var(), k.f(1.).var(), k.f(1.).var(), k.u(0).var());
-    let total = k.f(0.).var();
-    k.repeat(
-        || i.get().le(k.u(detail)),
-        || {
-            let q = p * scale.get();
-            let base = q.floor();
-            let t = q.frac().sq() * (k.f(3.) - q.frac() * k.f(2.));
-            let row = |b| lattice(b, 0).mix(lattice(b + k.v(X), 0), t.x());
-            let layer = |b| row(b).mix(row(b + k.v(Y)), t.y());
-            sum.add(weight.get() * layer(base).mix(layer(base + k.v(Z)), t.z()));
-            total.add(weight.get());
-            scale.set(scale.get() * k.f(2.));
-            weight.set(weight.get() * k.f(rough));
-            i.add(k.u(1));
-        },
-    );
-    sum.get() / total.get()
-}
 impl Compiler<'_> {
     pub fn emission<'a>(&mut self, shader: &Shader, c: Inputs<'a>) -> E<'a> {
+        self.camera_emission(shader, c).max(c.wo.k.v(ZERO))
+    }
+    // Keep signed channels on camera hits, as in the full material path.
+    // Only the light sampler and background require nonnegative energy.
+    pub fn camera_emission<'a>(&mut self, shader: &Shader, c: Inputs<'a>) -> E<'a> {
         let k = c.wo.k;
         let mut m = Material {
+            sky_response: k.v(ZERO),
             holdout: k.f(0.),
             lobes: vec![],
             emission: k.v(ZERO),
             albedo: k.v(ZERO),
         };
         self.node(&shader.root, c, k.f(1.), &mut m);
-        m.emission.max(k.v(ZERO))
+        m.emission
     }
     pub fn background<'a>(
         &mut self,
@@ -137,6 +124,7 @@ impl Compiler<'_> {
         {
             k.when(id.eq(k.u(i as u32)), || {
                 let mut m = Material {
+                    sky_response: black,
                     holdout: k.f(0.),
                     lobes: vec![],
                     emission: black,
@@ -347,20 +335,18 @@ impl Compiler<'_> {
                 let p = get(v);
                 k.v(m.t) + k.v(m.x) * p.x() + k.v(m.y) * p.y() + k.v(m.z) * p.z()
             }
+            Value::BrickColor(brick, [a, b, mortar]) => {
+                let factors = get(brick);
+                get(a)
+                    .mix(get(b), factors.x())
+                    .mix(get(mortar), factors.y())
+            }
             Value::Checker(v, a, b, scale) => {
-                let p = (get(v) * get(scale).lum()).floor();
+                let p = ((get(v) * get(scale).lum() + k.f(1e-6)) * k.f(0.999999)).floor();
                 let odd = ((p.x() + p.y() + p.z()) * k.f(0.5)).frac().ge(k.f(0.5));
                 odd.select(get(b), get(a))
             }
-            Value::Noise(v, s, detail, rough, color) => {
-                let q = get(v) * get(s).lum();
-                let noise = |p| fractal(p, *detail, *rough);
-                if *color {
-                    k.xyz(noise(q), noise(q + k.v(Y * 13.)), noise(q - k.v(X * 59.)))
-                } else {
-                    noise(q).splat()
-                }
-            }
+            Value::Noise(noise) => noise.device(noise.inputs.each_ref().map(|arg| get(arg))),
             Value::Voronoi(v, s) => {
                 let q = get(v) * get(s).lum();
                 let d = k.f(3.).var();
@@ -438,13 +424,30 @@ impl Compiler<'_> {
                 let ior = get(v).lum().max(k.f(1e-4));
                 fresnel(c.wo.dot(h.n).abs().min(one), h.front.select(one / ior, ior)).splat()
             }
-            Value::Normal(v, s) => {
+            Value::Normal(space, v, s) => {
                 let q = get(v) * k.f(2.) - one;
-                h.n.mix(
-                    h.tangent * q.x() + h.n.cross(h.tangent) * q.y() + h.n * q.z(),
-                    get(s).lum(),
-                )
-                .unit()
+                let mapped = match space {
+                    NormalSpace::Tangent => {
+                        let mirror = h.object.map_or(one, |obj| {
+                            obj.vec(0)
+                                .dot(obj.vec(3).cross(obj.vec(6)))
+                                .lt(zero)
+                                .select(-one, one)
+                        });
+                        let tangent = h.front.select(h.tangent, -h.tangent);
+                        tangent * q.x() + h.n.cross(h.tangent) * (mirror * q.y()) + h.n * q.z()
+                    }
+                    NormalSpace::World | NormalSpace::Object => {
+                        let v = if matches!(space, NormalSpace::Object) {
+                            h.object.map_or(q, |obj| crate::gpu::trace::normal(obj, q))
+                        } else {
+                            q
+                        }
+                        .unit();
+                        h.front.select(v, -v)
+                    }
+                };
+                h.n.mix(mapped, get(s).lum()).unit()
             }
             Value::Bump(height, distance) => {
                 let distance = get(distance).lum();
@@ -488,6 +491,12 @@ impl Compiler<'_> {
     }
     fn node<'a>(&mut self, node: &Node, c: Inputs<'a>, w: E<'a>, m: &mut Material<'a>) {
         let k = w.k;
+        if matches!(node, Node::Principled { .. }) && self.ggx.is_none() {
+            self.ggx = Some(self.data.len() as u32);
+            self.data
+                .extend(super::ggx::TABLE.as_flattened().iter().map(|x| x.to_bits()));
+        }
+        let table = self.ggx;
         let (zero, one, black, white) = (k.f(0.), k.f(1.), k.v(ZERO), k.v(ONE));
         let mut get = |input: &Value| self.value(input, c);
         let anisotropy = node.anisotropy().map(|(strength, rotation)| {
@@ -499,7 +508,11 @@ impl Compiler<'_> {
             )
         });
         let mut add = |kind, color: E<'a>, alpha, f0, ior: E<'a>, dist: Distribution| {
-            let eta = c.hit.front.select(one / ior, ior);
+            let eta = if kind == SCHLICK {
+                one / ior
+            } else {
+                c.hit.front.select(one / ior, ior)
+            };
             let alpha = if kind == GLASS || kind == REFRACT {
                 (ior - one).abs().lt(k.f(1e-5)).select(zero, alpha)
             } else {
@@ -620,12 +633,13 @@ impl Compiler<'_> {
                 sheen,
                 coat_roughness,
                 specular,
+                multi_ggx,
                 ..
             } => {
                 let alpha = get(alpha).lum().clamp(0., 1.);
                 add(PASS, white * (w * (one - alpha)), zero, white, one, ggx);
                 let w = w * alpha;
-                let base = get(base).max(black).min(white);
+                let base = get(base).max(black);
                 let metal = get(metal).lum().clamp(0., 1.);
                 let trans = get(transmission).lum().clamp(0., 1.);
                 let ior = get(ior).lum().max(k.f(0.001));
@@ -653,32 +667,47 @@ impl Compiler<'_> {
                     get(coat_tint) * (coat * w),
                     get(coat_roughness).lum().clamp(0., 1.).sq(),
                     coat_f0.splat(),
-                    one,
+                    index,
                     ggx,
                 );
                 let w = w * (one - coat * coat_f0);
                 let opaque = (one - metal) * (one - trans);
+                let [falloff, scale, darkening, integral] =
+                    super::ggx::device(table.unwrap(), rough.sqrt(), c.hit.n.dot(c.wo), f0);
+                let (scale, darkening) = if *multi_ggx {
+                    (scale, darkening)
+                } else {
+                    (one, one)
+                };
+                let tint = (get(spec_tint).max(black) * f0).min(white);
+                let layer = tint.mix(white, falloff).peak() * darkening;
                 add(
                     DIFFUSE,
-                    base * (opaque * (one - f0) * w),
+                    base * (opaque * (one - layer) * w),
                     zero,
                     white,
                     one,
                     ggx,
                 );
-                let spec = (get(spec_tint) * (opaque * f0) + base * metal)
-                    / (opaque + metal).max(k.f(1e-12));
+                let dielectric = f0.gt(zero).select(opaque * scale, zero);
+                m.sky_response = base * (one - layer) + (dielectric * integral).splat();
+                let spec = (tint * dielectric + base.min(white) * metal)
+                    / (dielectric + metal).max(k.f(1e-12));
+                let r = f0.sqrt();
+                let eta = ((one - r) / (one + r)).max(k.f(1e-5));
                 add(
                     SCHLICK,
-                    white * ((opaque + metal) * w),
+                    white * ((dielectric + metal) * w),
                     rough,
                     spec,
-                    one,
+                    metal
+                        .eq(zero)
+                        .select(ior.lt(one).select(eta, one / eta), one),
                     ggx,
                 );
                 add(
                     GLASS,
-                    base * ((one - metal) * trans * w),
+                    base.min(white) * ((one - metal) * trans * w),
                     rough,
                     white,
                     ior,
@@ -686,6 +715,50 @@ impl Compiler<'_> {
                 );
             }
         }
+    }
+    // Sum both lobes for analytic lamps and integrate the entire visible
+    // hemisphere for a constant world. Scene construction checks visibility.
+    pub fn exposed<'a>(
+        &mut self,
+        shader: &Shader,
+        c: Inputs<'a>,
+        direction: Option<E<'a>>,
+    ) -> (E<'a>, E<'a>, E<'a>) {
+        let k = c.wo.k;
+        let black = k.v(ZERO);
+        let mut m = Material {
+            sky_response: black,
+            holdout: k.f(0.),
+            lobes: vec![],
+            emission: black,
+            albedo: black,
+        };
+        self.node(&shader.root, c, k.f(1.), &mut m);
+        let mut response = black;
+        if let Some(wi) = direction {
+            for l in m.lobes {
+                if l.kind == DIFFUSE {
+                    response = response + l.color * (wi.dot(c.hit.n).max(k.f(0.)) * k.f(1. / PI));
+                } else if l.kind == SCHLICK {
+                    let spec = Bsdf {
+                        holdout: m.holdout,
+                        anisotropy: None,
+                        kind: k.u(SCHLICK),
+                        color: l.color,
+                        n: c.hit.n,
+                        smooth_normal: None,
+                        f0: l.f0,
+                        alpha: l.alpha,
+                        eta: l.eta,
+                        beckmann: k.u(0).eq(k.u(1)),
+                        albedo: m.albedo,
+                        emission: black,
+                    };
+                    response = response + spec.eval(c.wo, wi).0;
+                }
+            }
+        }
+        (m.albedo, m.sky_response, response)
     }
     pub fn shade<'a>(
         &mut self,
@@ -713,9 +786,15 @@ impl Compiler<'_> {
             k.when(id.eq(k.u(i as u32)), || {
                 if let Some(v) = &shader.normal {
                     let mapped = self.value(v, c).unit();
-                    n.set(mapped.dot(c.wo).gt(k.f(0.)).select(mapped, c.hit.n));
+                    let valid = if shader.lambertian() {
+                        mapped.dot(mapped).gt(k.f(0.))
+                    } else {
+                        mapped.dot(c.wo).gt(k.f(0.))
+                    };
+                    n.set(valid.select(mapped, c.hit.n));
                 }
                 let mut m = Material {
+                    sky_response: black,
                     holdout: k.f(0.),
                     lobes: vec![],
                     emission: black,
@@ -774,6 +853,10 @@ impl Compiler<'_> {
             kind: kind.get(),
             color: color.get(),
             n: n.get(),
+            smooth_normal: shaders
+                .iter()
+                .any(|s| s.normal.is_some())
+                .then_some(c.hit.n),
             f0: f0.get(),
             alpha: alpha.get(),
             eta: eta.get(),

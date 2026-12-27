@@ -1,5 +1,7 @@
 # Renderer performance and verification
 
+These earlier measurements cover Rust builds through `dde9774`. See the [Blender Cycles comparison](cycles-comparison.md) for measurements against Blender on the CPU and two GPUs.
+
 ## Timings
 
 These are end-to-end wall times on Windows x86-64 with a Ryzen 9 7950X3D (32 logical processors) and a GeForce RTX 4090. Each row gives the median of five runs of each release executable, alternating the pre-audit and updated builds. The binaries ran as fresh processes with warm caches. Times include process startup, scene import, acceleration structures, GPU setup when applicable, rendering, postprocessing and file output. The renderer used automatic CPU thread selection and the default progress interval of 16 samples.

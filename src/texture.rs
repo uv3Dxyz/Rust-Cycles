@@ -24,7 +24,8 @@ pub(crate) struct Sampling {
     pub y: Extension,
     pub filter: Filter,
 }
-pub(crate) struct Image {
+/// Decoded, top-down image with RGB and alpha samples in row-major order.
+pub struct Image {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<(Vec3, f32)>,
@@ -65,6 +66,8 @@ fn token<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, String> {
     std::str::from_utf8(a).map_err(|e| e.to_string())
 }
 impl Image {
+    /// Keep values unchanged when `linear` is set. Otherwise convert 8-bit
+    /// color channels from sRGB. Floating-point images are always linear.
     pub fn read(path: &Path, linear: bool) -> Result<Self, String> {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::decode(&data, linear).map_err(|e| format!("{}: {e}", path.display()))
@@ -191,8 +194,9 @@ impl Image {
             pixels,
         })
     }
-    pub fn sample(&self, uv: Vec3, s: Sampling) -> Vec3 {
+    pub(crate) fn sample(&self, uv: Vec3, s: Sampling) -> Vec3 {
         let map = |t: f32, ext| match ext {
+            Extension::Repeat if (0. ..1.).contains(&t) => t,
             Extension::Repeat => t.rem_euclid(1.),
             Extension::Mirror => 1. - (t.rem_euclid(2.) - 1.).abs(),
             Extension::Clip => t.clamp(-1., 2.),
@@ -206,6 +210,9 @@ impl Image {
         let y = v.floor() as i32;
         let index = |i: i32, n: usize, ext| {
             let n = n as i32;
+            if (0..n).contains(&i) {
+                return i;
+            }
             match ext {
                 Extension::Repeat => i.rem_euclid(n),
                 Extension::Mirror => {
@@ -226,6 +233,17 @@ impl Image {
             if s.alpha { ONE * a } else { c }
         };
         let (a, b) = (u - x as f32, v - y as f32);
+        if s.filter == Filter::Linear
+            && !s.alpha
+            && x >= 0
+            && y >= 0
+            && (x as usize) + 1 < self.width
+            && (y as usize) + 1 < self.height
+        {
+            let offset = y as usize * self.width + x as usize;
+            let row = |i: usize| self.pixels[i].0.mix(self.pixels[i + 1].0, a);
+            return row(offset).mix(row(offset + self.width), b);
+        }
         match s.filter {
             // Select the texel in UV space before flipping to top-down storage.
             Filter::Closest => get(

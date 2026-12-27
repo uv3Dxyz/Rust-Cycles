@@ -25,7 +25,7 @@ fn session(
     words: usize,
 ) -> Result<vulkan::Session, String> {
     let hardware =
-        s.hardware_ray_tracing && pass == BakePass::AmbientOcclusion && adapter.ray_query();
+        s.hardware_ray_tracing && pass == BakePass::AmbientOcclusion && adapter.ray_query(scene);
     let mut packed = Packed::new(scene, hardware)?;
     let (address, first) = packed.geometry[object];
     let start = packed.data.len() as u32;
@@ -33,6 +33,7 @@ fn session(
         packed.data.extend([t.face, t.u.to_bits(), t.v.to_bits()]);
     }
     let mut compiler = Compiler {
+        ggx: None,
         data: &mut packed.data,
         images: HashMap::new(),
     };
@@ -60,7 +61,7 @@ fn session(
                     n,
                 )
             } else {
-                let tri = k.u(first) + (face - k.u(1)) * k.u(30);
+                let tri = k.u(first) + (face - k.u(1)) * k.u(super::pack::TRIANGLE_WORDS);
                 (tri, k.v(ZERO), tri.vec(3).cross(tri.vec(6)))
             };
             let ray = Ray {

@@ -27,6 +27,7 @@ pub struct Bsdf<'a> {
     pub kind: E<'a>,
     pub color: E<'a>,
     pub n: E<'a>,
+    pub smooth_normal: Option<E<'a>>,
     pub f0: E<'a>,
     pub alpha: E<'a>,
     pub eta: E<'a>,
@@ -57,6 +58,10 @@ impl<'a> Bsdf<'a> {
     pub fn pass(&self) -> E<'a> {
         self.kind.eq(self.n.k.u(PASS))
     }
+    pub fn allows(&self, through: E<'a>) -> E<'a> {
+        let transmit = self.kind.eq(self.n.k.u(TRANSLUCENT)).or(self.pass());
+        self.glass().or(through.select(transmit, transmit.not()))
+    }
     pub fn continuous(&self) -> E<'a> {
         self.cosine_sampled()
             .or(self.alpha.ge(self.n.k.f(0.001)).and(self.pass().not()))
@@ -69,9 +74,15 @@ impl<'a> Bsdf<'a> {
             .eq(k.u(REFRACT))
             .and(f.lt(k.f(1.)))
             .select(k.f(0.), f);
-        let schlick = self
-            .f0
-            .mix(k.v(ONE), (k.f(1.) - cos).max(k.f(0.)).pow(k.f(5.)));
+        let one = k.f(1.);
+        let f0 = ((one - self.eta) / (one + self.eta)).sq();
+        let curve = ((f - f0) / (one - f0).max(k.f(1e-8))).clamp(0., 1.);
+        let schlick = self.f0.mix(
+            k.v(ONE),
+            self.eta
+                .eq(one)
+                .select((one - cos).max(k.f(0.)).pow(k.f(5.)), curve),
+        );
         self.glass().select(
             glass.splat(),
             self.kind.eq(k.u(SCHLICK)).select(schlick, k.v(ONE)),
@@ -115,6 +126,22 @@ impl<'a> Bsdf<'a> {
                 let b = k.f(0.45) * s / (s + k.f(0.09));
                 let correction = (wi.dot(wo) - no * ni).max(k.f(0.)) / no.max(ni.abs());
                 let response = (density * (a + b * correction)).var();
+                if let Some(ns) = self.smooth_normal {
+                    let i = ns.dot(wi);
+                    let d = ns.dot(n);
+                    let alpha2 =
+                        (k.f(0.125) * (k.f(1.) / d.sq().max(k.f(1e-12)) - k.f(1.))).clamp(0., 1.);
+                    let slope = (k.f(1.) / i.sq().max(k.f(1e-12)) - k.f(1.)).max(k.f(0.));
+                    let shadow = k.f(2.) / (k.f(1.) + (k.f(1.) + alpha2 * slope).sqrt());
+                    let valid_side = (i * d * ni).ge(k.f(0.)).and(i.abs().ge(k.f(1e-6)));
+                    let apply = self
+                        .kind
+                        .le(k.u(TRANSLUCENT))
+                        .and((ns - n).dot(ns - n).gt(k.f(0.)));
+                    response.set(
+                        response.get() * apply.select(valid_side.select(shadow, k.f(0.)), k.f(1.)),
+                    );
+                }
                 k.when(self.kind.eq(k.u(SHEEN)).and(valid), || {
                     let nh = (wi + wo).unit().dot(n);
                     let inv = k.f(1.) / s.max(k.f(0.01));
@@ -166,7 +193,9 @@ impl<'a> Bsdf<'a> {
                     let r = self.reflection(oh);
                     let ratio = reflect.select(r, k.v(ONE) - r);
                     let scale = reflect.select(k.f(1.), self.eta.sq());
-                    f.set(self.color * ratio * (visible * self.g1(ni.abs(), wi) * jac * scale));
+                    let g = self.g1(ni.abs(), wi);
+                    let masking = g / (g + self.g1(no, wo) * (k.f(1.) - g)).max(k.f(1e-12));
+                    f.set(self.color * ratio * (visible * masking * jac * scale));
                     pdf.set(
                         self.glass().select(ratio.x(), k.f(1.))
                             * self.beckmann.select(d * nh, visible)
@@ -177,7 +206,7 @@ impl<'a> Bsdf<'a> {
         );
         (f.get(), pdf.get())
     }
-    fn micro_normal(&self, wo: E<'a>, rng: &Rng<'a>) -> E<'a> {
+    fn micro_normal(&self, wo: E<'a>, rng: &Rng<'a>, disk: (E<'a>, E<'a>)) -> E<'a> {
         let n = self.n;
         let k = n.k;
         let a = self.alpha;
@@ -191,7 +220,7 @@ impl<'a> Bsdf<'a> {
             .z()
             .lt(k.f(0.99999))
             .select(k.v(crate::Z).cross(v).unit(), k.v(crate::X));
-        let (u, w) = rng.disk();
+        let (u, w) = disk;
         let w = (k.f(1.) - u.sq())
             .max(k.f(0.))
             .sqrt()
@@ -203,18 +232,25 @@ impl<'a> Bsdf<'a> {
         let beck = (x * (r * ax * phi.cos()) + y * (r * ay * phi.sin()) + n).unit();
         a.lt(k.f(0.001)).select(n, self.beckmann.select(beck, ggx))
     }
-    pub fn sample(&self, wo: E<'a>, rng: &Rng<'a>) -> Bounce<'a> {
+    pub fn sample(&self, wo: E<'a>, rng: &Rng<'a>, direct: Option<(u32, E<'a>)>) -> Bounce<'a> {
         let n = self.n;
         let k = n.k;
         let d = (-wo).var();
         let weight = self.color.var();
         let pdf = k.f(0.).var();
         k.when(self.pass().not(), || {
+            let disk = if let Some((table, depth)) = direct {
+                let r = rng.direct(table, depth, 4).sqrt();
+                let phi = rng.direct(table, depth, 5) * k.f(TAU);
+                (r * phi.cos(), r * phi.sin())
+            } else {
+                rng.disk()
+            };
             let valid = k.u(1).eq(k.u(1)).var();
             k.branch(
                 self.cosine_sampled(),
                 || {
-                    let (x, y) = rng.disk();
+                    let (x, y) = disk;
                     let z = (k.f(1.) - x * x - y * y).max(k.f(0.)).sqrt();
                     d.set(rotate(
                         k.xyz(x, y, z),
@@ -222,7 +258,7 @@ impl<'a> Bsdf<'a> {
                     ));
                 },
                 || {
-                    let h = self.micro_normal(wo, rng);
+                    let h = self.micro_normal(wo, rng, disk);
                     let cos = wo.dot(h).min(k.f(1.));
                     let r = self.reflection(cos);
                     let transmit = self.glass().and(rng.next().ge(r.x()));

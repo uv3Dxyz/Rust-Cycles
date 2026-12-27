@@ -47,6 +47,12 @@ pub fn adapters() -> Result<Vec<Adapter>, String> {
         Ok(vec![])
     }
 }
+/// Release idle Vulkan devices. Call after dropping all renderers to also
+/// refresh enumeration on next use. Live renderers retain the current instance.
+pub fn clear_gpu_cache() {
+    #[cfg(feature = "vulkan")]
+    vulkan::clear();
+}
 
 #[cfg(all(test, feature = "vulkan"))]
 mod tests {

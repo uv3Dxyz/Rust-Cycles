@@ -187,8 +187,9 @@ fn input_key(node: Record, tag: &str, socket: Record, i: usize) -> Option<String
             _ => &id,
         },
         "separate_color" | "combine_color" => &name,
-        "checker_texture" if i == 1 => "color1",
-        "checker_texture" if i == 2 => "color2",
+        // Blender returns Color1 at factor one, Color2 at factor zero.
+        "checker_texture" if i == 1 => "color2",
+        "checker_texture" if i == 2 => "color1",
         _ => &id,
     };
     Some(k.to_owned())
@@ -433,6 +434,15 @@ impl<'a> Graph<'a, '_> {
                     },
                 );
             }
+            "normal_map" => {
+                let space = match storage.and_then(|v| v.int("space")).unwrap_or(0) {
+                    0 => "tangent",
+                    1 => "object",
+                    2 => "world",
+                    _ => return Err("unsupported legacy normal map space".into()),
+                };
+                attr(&mut e, "space", space);
+            }
             "normal" => {
                 if let Some(v) = node.list("outputs").first().and_then(|s| value(*s)) {
                     attr(&mut e, "direction", v);
@@ -466,6 +476,18 @@ impl<'a> Graph<'a, '_> {
                     "window_origin",
                     triple([0.5 - self.camera.shift_x, 0.5 - self.camera.shift_y, 0.]),
                 );
+            }
+            "noise_texture" => {
+                if let Some(st) = storage {
+                    if let Some(n) = st.int("dimensions").filter(|d| (1..=4).contains(d)) {
+                        attr(&mut e, "dimensions", n);
+                    }
+                    // Legacy Noise Texture nodes predate the Lacunarity input
+                    // and always used normalized fractional Brownian motion.
+                    if inputs.iter().any(|s| key(&identifier(*s)) == "lacunarity") {
+                        attr(&mut e, "normalize", st.int("normalize") != Some(0));
+                    }
+                }
             }
             "white_noise_texture" => attr(&mut e, "dimensions", custom),
             "float_curve" | "vector_curves" | "rgb_curves" => {
@@ -641,6 +663,7 @@ impl<'a> Graph<'a, '_> {
                 };
                 attr(&mut e, "blend_type", operation(MIX, mode)?);
             }
+            "principled_bsdf" if custom == 2 => attr(&mut e, "distribution", "ggx"),
             "glossy_bsdf" | "glass_bsdf" | "refraction_bsdf" if custom == 0 => {
                 attr(&mut e, "distribution", "beckmann")
             }

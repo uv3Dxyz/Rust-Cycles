@@ -57,10 +57,13 @@ impl Microfacet {
             (w.dot(self.axis) / self.aspect).powi(2)
                 + (w.dot(n.cross(self.axis)) * self.aspect).powi(2)
         };
-        let tan = self.alpha * projected.sqrt() / cos;
         match self.model {
-            Distribution::Ggx => 2. / (1. + (1. + tan * tan).sqrt()),
+            Distribution::Ggx => {
+                let root = (cos * cos + self.alpha * self.alpha * projected).sqrt();
+                2. * cos / (cos + root)
+            }
             Distribution::Beckmann => {
+                let tan = self.alpha * projected.sqrt() / cos;
                 if tan < 0.625 {
                     1.
                 } else {
@@ -70,7 +73,12 @@ impl Microfacet {
             }
         }
     }
-    fn sample(self, n: Vec3, wo: Vec3, s: &mut Sampler) -> Vec3 {
+    // Height-correlated Smith G2 divided by the visible normal sampler's G1.
+    fn visibility_ratio(self, no: f32, wo: Vec3, ni: f32, wi: Vec3, n: Vec3) -> f32 {
+        let g = self.g1(ni, wi, n);
+        g / (g + self.g1(no, wo, n) * (1. - g)).max(1e-12)
+    }
+    fn sample(self, n: Vec3, wo: Vec3, s: &mut Sampler, primary: bool) -> Vec3 {
         if self.alpha < 0.001 {
             return n;
         }
@@ -92,7 +100,7 @@ impl Microfacet {
                 // Sample the projected visible hemisphere in stretched tangent space.
                 let v = Vec3(wo.dot(x) * ax, wo.dot(y) * ay, wo.dot(n)).unit();
                 let t = if v.2 < 0.99999 { Z.cross(v).unit() } else { X };
-                let (u, w) = s.disk();
+                let (u, w) = s.scatter_disk(primary);
                 let blend = 0.5 * (1. + v.2);
                 let w = (1. - blend) * (1. - u * u).max(0.).sqrt() + blend * w;
                 let h = t * u + v.cross(t) * w + v * (1. - u * u - w * w).max(0.).sqrt();
@@ -119,6 +127,7 @@ pub(crate) enum Kind {
     Glossy {
         micro: Microfacet,
         f0: Option<Vec3>,
+        dielectric_eta: Option<f32>,
     },
     Glass {
         micro: Microfacet,
@@ -134,9 +143,29 @@ struct Lobe {
     weight: f32,
 }
 impl Kind {
+    fn allows(self, through: bool) -> bool {
+        match self {
+            Self::Glass { .. } => true,
+            Self::Diffuse { transmit, .. } => transmit == through,
+            Self::Transparent => through,
+            _ => !through,
+        }
+    }
     fn reflection(self, cos: f32) -> Vec3 {
         match self {
-            Self::Glossy { f0: Some(f0), .. } => f0.mix(ONE, (1. - cos).powi(5)),
+            Self::Glossy {
+                f0: Some(f0),
+                dielectric_eta,
+                ..
+            } => {
+                let t = if let Some(eta) = dielectric_eta {
+                    let f = ((1. - eta) / (1. + eta)).powi(2);
+                    ((fresnel(cos, eta) - f) / (1. - f).max(1e-8)).clamp(0., 1.)
+                } else {
+                    (1. - cos).powi(5)
+                };
+                f0.mix(ONE, t)
+            }
             Self::Glass {
                 eta,
                 refraction_only,
@@ -152,7 +181,7 @@ impl Kind {
     fn eval(self, n: Vec3, wo: Vec3, wi: Vec3) -> (Vec3, f32) {
         let no = n.dot(wo);
         let ni = n.dot(wi);
-        if no <= 0. || ni == 0. {
+        if ni == 0. || (no <= 0. && !matches!(self, Self::Diffuse { rough: 0., .. })) {
             return (ZERO, 0.);
         }
         let micro = match self {
@@ -192,6 +221,9 @@ impl Kind {
                     return (ZERO, 0.);
                 }
                 let pdf = ni.abs() / PI;
+                if rough == 0. {
+                    return (ONE * pdf, pdf);
+                }
                 let sigma = rough * rough;
                 let a = 1. - 0.5 * sigma / (sigma + 0.33);
                 let b = 0.45 * sigma / (sigma + 0.09);
@@ -235,7 +267,7 @@ impl Kind {
             1.
         };
         (
-            f * (visible * micro.g1(ni.abs(), wi, n) * jacobian * scale),
+            f * (visible * micro.visibility_ratio(no, wo, ni.abs(), wi, n) * jacobian * scale),
             prob * pdf_h * jacobian,
         )
     }
@@ -258,6 +290,9 @@ pub(crate) struct Closure {
     pub albedo: Vec3,
     pub transparent: Vec3,
     pub n: Vec3,
+    pub smooth_normal: Option<Vec3>,
+    pub sky_response: Vec3,
+    ng: Vec3,
 }
 impl Closure {
     pub fn new(n: Vec3) -> Self {
@@ -274,7 +309,24 @@ impl Closure {
             albedo: ZERO,
             transparent: ZERO,
             n,
+            smooth_normal: None,
+            sky_response: ZERO,
+            ng: n,
         }
+    }
+    // Only lobes below len are live. Reuse this storage across paths and
+    // bounces rather than initializing and moving MAX_LOBES on every hit.
+    pub fn reset(&mut self, n: Vec3, ng: Vec3) {
+        self.len = 0;
+        self.sum = 0.;
+        self.emission = ZERO;
+        self.albedo = ZERO;
+        self.holdout = 0.;
+        self.transparent = ZERO;
+        self.n = n;
+        self.smooth_normal = None;
+        self.sky_response = ZERO;
+        self.ng = ng;
     }
     pub fn add(&mut self, kind: Kind, color: Vec3) {
         let color = color.max(ZERO);
@@ -317,20 +369,60 @@ impl Closure {
             Kind::Transparent => false,
         })
     }
+    // Cycles' GGX bump terminator correction (Conty Estevez et al.).
+    // Attenuate the response, leaving the sampling density unchanged.
+    fn bump_shadow(&self, wi: Vec3) -> f32 {
+        let Some(ns) = self.smooth_normal else {
+            return 1.;
+        };
+        let i = ns.dot(wi);
+        let d = ns.dot(self.n);
+        if i * d * self.n.dot(wi) < 0. || i.abs() < 1e-6 {
+            return 0.;
+        }
+        let alpha2 = (0.125 * (1. / (d * d) - 1.)).clamp(0., 1.);
+        2. / (1. + (1. + alpha2 * (1. / (i * i) - 1.).max(0.)).sqrt())
+    }
     pub fn eval(&self, wo: Vec3, wi: Vec3) -> (Vec3, f32) {
         let (mut value, mut pdf) = (ZERO, 0.);
-        for l in &self.lobes[..self.len] {
+        // A perturbed shading normal cannot turn reflection into transmission.
+        let through = self.ng.dot(wi) < 0.;
+        if self.len == 1 {
+            let l = &self.lobes[0];
+            if !l.kind.allows(through) {
+                return (ZERO, 0.);
+            }
             let (f, p) = l.kind.eval(self.n, wo, wi);
-            value += l.color * f;
+            let scale = if matches!(l.kind, Kind::Diffuse { .. }) {
+                self.bump_shadow(wi)
+            } else {
+                1.
+            };
+            return (l.color * f * scale, p);
+        }
+        for l in &self.lobes[..self.len] {
+            if !l.kind.allows(through) {
+                continue;
+            }
+            let (f, p) = l.kind.eval(self.n, wo, wi);
+            let scale = if matches!(l.kind, Kind::Diffuse { .. }) {
+                self.bump_shadow(wi)
+            } else {
+                1.
+            };
+            value += l.color * f * scale;
             pdf += p * l.weight;
         }
         (value, if self.sum > 0. { pdf / self.sum } else { 0. })
     }
     pub fn sample(&self, wo: Vec3, s: &mut Sampler) -> Option<Bounce> {
+        self.sample_path(wo, s, false)
+    }
+    pub fn sample_path(&self, wo: Vec3, s: &mut Sampler, primary: bool) -> Option<Bounce> {
         if self.len == 0 {
             return None;
         }
-        let mut choice = s.uniform() * self.sum;
+        let mut choice = s.direct(primary, 3) * self.sum;
         let l = self.lobes[..self.len]
             .iter()
             .find(|l| {
@@ -350,10 +442,24 @@ impl Closure {
         };
         let wi = match l.kind {
             Kind::Transparent => return delta(-wo, ONE, true),
-            Kind::Sheen { .. } | Kind::Toon { .. } => s.cosine(n),
-            Kind::Diffuse { transmit, .. } => s.cosine(if transmit { -n } else { n }),
+            Kind::Sheen { .. } | Kind::Toon { .. } => s.scatter_cosine(n, primary),
+            Kind::Diffuse { transmit, rough } => {
+                let axis = if transmit { -n } else { n };
+                let wi = s.scatter_cosine(axis, primary);
+                if self.len == 1 && rough == 0. {
+                    let pdf = axis.dot(wi) / PI;
+                    return (pdf > 0. && l.kind.allows(self.ng.dot(wi) < 0.)).then_some(Bounce {
+                        wi,
+                        weight: l.color * self.bump_shadow(wi),
+                        pdf,
+                        transparent: false,
+                        diffuse: true,
+                    });
+                }
+                wi
+            }
             Kind::Glossy { micro, .. } | Kind::Glass { micro, .. } => {
-                let h = micro.sample(n, wo, s);
+                let h = micro.sample(n, wo, s, primary);
                 let cos = wo.dot(h).min(1.);
                 if cos <= 0. {
                     return None;
@@ -376,7 +482,8 @@ impl Closure {
                     wi
                 } else {
                     let wi = (h * (2. * cos) - wo).unit();
-                    if wi.dot(n) <= 0. {
+                    let ni = wi.dot(n);
+                    if ni <= 0. || (matches!(l.kind, Kind::Glossy { .. }) && self.ng.dot(wi) < 0.) {
                         return None;
                     }
                     if micro.alpha < 0.001 {
@@ -390,10 +497,30 @@ impl Closure {
                             false,
                         );
                     }
+                    // For a single GGX reflection the visible-normal density
+                    // cancels out of f*cos/pdf. Keep the PDF for light MIS.
+                    if self.len == 1
+                        && matches!(l.kind, Kind::Glossy { .. })
+                        && matches!(micro.model, Distribution::Ggx)
+                    {
+                        let no = n.dot(wo);
+                        let d = micro.d(n.dot(h).min(1.), h, n);
+                        let pdf = 0.25 * d * micro.g1(no, wo, n) / no;
+                        return (pdf > 0. && pdf.is_finite()).then_some(Bounce {
+                            wi,
+                            weight: l.color * r * micro.visibility_ratio(no, wo, ni, wi, n),
+                            pdf,
+                            transparent: false,
+                            diffuse: false,
+                        });
+                    }
                     wi
                 }
             }
         };
+        if !l.kind.allows(self.ng.dot(wi) < 0.) {
+            return None;
+        }
         let (f, pdf) = self.eval(wo, wi);
         (pdf > 0. && pdf.is_finite()).then(|| Bounce {
             wi,
@@ -412,10 +539,78 @@ impl Closure {
 mod tests {
     use super::*;
     #[test]
+    fn single_lobe_weights_match_evaluation() {
+        let mut rng = Sampler::new(0, 41, 0);
+        for kind in [
+            Kind::Diffuse {
+                rough: 0.,
+                transmit: false,
+            },
+            Kind::Diffuse {
+                rough: 0.,
+                transmit: true,
+            },
+            Kind::Glossy {
+                micro: Microfacet {
+                    alpha: 0.23,
+                    axis: X,
+                    aspect: 1.,
+                    model: Distribution::Ggx,
+                },
+                f0: None,
+                dielectric_eta: None,
+            },
+            Kind::Glossy {
+                micro: Microfacet {
+                    alpha: 0.42,
+                    axis: X,
+                    aspect: 1.6,
+                    model: Distribution::Ggx,
+                },
+                f0: Some(Vec3(0.7, 0.3, 0.1)),
+                dielectric_eta: None,
+            },
+        ] {
+            let mut c = Closure::new(Z);
+            c.add(kind, Vec3(0.4, 0.7, 0.8));
+            let wo = Vec3(-0.2, 0.6, 0.4).unit();
+            let mut accepted = 0;
+            for _ in 0..1024 {
+                if let Some(b) = c.sample(wo, &mut rng) {
+                    let (f, pdf) = c.eval(wo, b.wi);
+                    assert!((b.pdf - pdf).abs() < 2e-5 * (1. + pdf));
+                    assert!((b.weight * pdf - f).length() < 2e-5 * (1. + f.length()));
+                    accepted += 1;
+                }
+            }
+            assert!(accepted > 512);
+        }
+    }
+    #[test]
     fn dielectric_limits() {
         assert!((fresnel(1., 1. / 1.5) - 0.04).abs() < 1e-6);
         assert_eq!(fresnel(0.4, 1.5), 1.);
         assert_eq!(fresnel(0., 1.), 0.);
+    }
+    #[test]
+    fn normal_maps_keep_diffuse_rays_above_the_face() {
+        let mut c = Closure::new(Z);
+        c.reset(Vec3(1., 0., -0.1).unit(), Z);
+        c.add(
+            Kind::Diffuse {
+                rough: 0.,
+                transmit: false,
+            },
+            ONE,
+        );
+        assert_eq!(c.eval(Z, -Z), (ZERO, 0.));
+        assert!(c.eval(Z, (X + Z).unit()).1 > 0.);
+        let mut s = Sampler::new(1, 2, 3);
+        for _ in 0..128 {
+            if let Some(b) = c.sample(Z, &mut s) {
+                assert!(b.wi.2 >= 0.);
+            }
+        }
     }
     #[test]
     fn rough_glass_is_finite_on_both_sides() {

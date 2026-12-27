@@ -42,7 +42,7 @@ cargo tree --offline
 
 The ignored tests require at least one real Vulkan GPU. The CLI accepts options before or after a scene path. The default output file is overwritten on subsequent runs. For a quick preview, use `--width 320 --height 200 -s 8`. For adaptive rendering, try `--adaptive 0.025 --samples 256`. Use `--threads 0` for automatic CPU parallelism. A fixed seed produces the same CPU samples across thread counts and progress intervals on a given build.
 
-The [performance report](docs/performance.md) includes measured CPU and GPU render times, reproducible settings and output comparisons. The [Blender regression results](docs/blend-verification.md) compare both GPU adapters with the CPU on 35 imported scenes.
+The [quality and performance comparison](docs/quality-performance.md) measures both renderers against independent high-sample references and reports startup separately. See the [earlier timings](docs/cycles-comparison.md) for the previous fixed-sample comparison and the [Blender regression results](docs/blend-verification.md) for CPU and GPU consistency on 35 imported scenes. The [GPU guide](docs/gpu.md#startup-and-reuse) explains pipeline caching and startup profiling.
 
 ## Examples
 
@@ -73,6 +73,8 @@ fn main() -> Result<(), String> {
 ```
 
 Library settings default to `Device::Cpu`. Return `false` from the callback to finish early with the current film. `Film::pixels()` gives top-to-bottom linear floating-point results. `Film::denoise_on(device)` filters the combined color while preserving the original lighting and guide passes.
+
+For repeated renders of the same immutable scene, prepare `Renderer::new(&scene, &settings)?` once and call `renderer.render(seed)?` for each fresh film. Use `Renderer::combined` when you only need RGBA, sample counts and variance. This skips auxiliary passes and reduces GPU transfers. Use the full renderer for denoising and multilayer EXR.
 
 ## What works
 
