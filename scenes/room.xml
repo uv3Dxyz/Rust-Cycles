@@ -1,0 +1,59 @@
+<cycles>
+  <!-- A small light transport test using the standalone Cycles XML vocabulary. -->
+  <camera width="512" height="512"/>
+  <transform translate="0 0 -4.25">
+    <camera type="perspective" fov="0.72"/>
+  </transform>
+  <integrator max_bounce="10" samples="128"/>
+  <background>
+    <background name="world" color="0.025 0.03 0.045" strength="1"/>
+    <connect from="world background" to="output surface"/>
+  </background>
+  <shader name="plaster">
+    <diffuse_bsdf name="paint" color="0.73 0.71 0.64"/>
+    <connect from="paint bsdf" to="output surface"/>
+  </shader>
+  <shader name="vermillion">
+    <diffuse_bsdf name="paint" color="0.72 0.065 0.022"/>
+    <connect from="paint bsdf" to="output surface"/>
+  </shader>
+  <shader name="turquoise">
+    <diffuse_bsdf name="paint" color="0.036 0.39 0.43"/>
+    <connect from="paint bsdf" to="output surface"/>
+  </shader>
+  <shader name="silver">
+    <glossy_bsdf name="reflection" color="0.89 0.93 0.96" roughness="0.16"/>
+    <connect from="reflection bsdf" to="output surface"/>
+  </shader>
+  <shader name="panel">
+    <emission name="bulb" color="1 0.905 0.78" strength="18"/>
+    <connect from="bulb emission" to="output surface"/>
+  </shader>
+  <state shader="plaster">
+    <mesh P="-1.2 -1.2 -1  -1.2 -1.2 1.5  1.2 -1.2 1.5  1.2 -1.2 -1" verts="0 1 2 3" nverts="4"/>
+    <mesh P="-1.2 1.2 -1  1.2 1.2 -1  1.2 1.2 1.5  -1.2 1.2 1.5" verts="0 1 2 3" nverts="4"/>
+    <mesh P="-1.2 -1.2 1.5  -1.2 1.2 1.5  1.2 1.2 1.5  1.2 -1.2 1.5" verts="0 1 2 3" nverts="4"/>
+    <transform translate="0.45 -0.46 0.61" rotate="20 0 1 0" scale="0.38 0.74 0.38">
+      <include src="objects/box.xml"/>
+    </transform>
+    <transform translate="-0.47 -0.94 -0.085" rotate="-17 0 1 0" scale="0.42 0.26 0.42">
+      <include src="objects/box.xml"/>
+    </transform>
+  </state>
+  <state shader="vermillion">
+    <mesh P="-1.2 -1.2 -1  -1.2 1.2 -1  -1.2 1.2 1.5  -1.2 -1.2 1.5" verts="0 1 2 3" nverts="4"/>
+  </state>
+  <state shader="turquoise">
+    <mesh P="1.2 -1.2 -1  1.2 -1.2 1.5  1.2 1.2 1.5  1.2 1.2 -1" verts="0 1 2 3" nverts="4"/>
+  </state>
+  <state shader="panel">
+    <mesh P="-.425 1.19 -.35  .425 1.19 -.35  .425 1.19 .45  -.425 1.19 .45" verts="0 1 2 3" nverts="4"/>
+  </state>
+  <state shader="silver" interpolation="smooth">
+    <transform translate="-.47 -.315 -.085" scale=".434 .434 .434">
+      <mesh subdivision="catmull-clark"
+        P="-1 -1 -1  1 -1 -1  1 1 -1  -1 1 -1  -1 -1 1  1 -1 1  1 1 1  -1 1 1"
+        verts="0 3 2 1  4 5 6 7  0 1 5 4  3 7 6 2  0 4 7 3  1 2 6 5" nverts="4 4 4 4 4 4"/>
+    </transform>
+  </state>
+</cycles>

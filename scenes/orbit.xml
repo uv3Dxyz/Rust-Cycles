@@ -1,0 +1,47 @@
+<cycles>
+  <!-- A wax core encircled by two brass strands, on a rippled ceramic ground. -->
+  <camera width="960" height="600" position="0 2.45 -6.6" target="0 1.21 0" fov_degrees="29" aperture="0.028"/>
+  <integrator samples="128" max_bounce="12" max_volume_bounce="10" seed="91"/>
+  <background color=".012 .026 .043"/>
+  <shader name="basin" displacement_method="true">
+    <wave_texture name="rings" wave_type="rings" scale="1.85" distortion="0.8"/>
+    <displacement name="disp" scale=".038" midlevel=".5"/>
+    <connect from="rings fac" to="disp height"/>
+    <connect from="disp displacement" to="output displacement"/>
+    <principled_bsdf name="lacquer" base_color=".012 .026 .038" roughness=".24" metallic=".42"/>
+    <connect from="lacquer bsdf" to="output surface"/>
+  </shader>
+  <shader name="brass">
+    <principled_bsdf name="metal" base_color=".86 .42 .105" roughness=".235" metallic="1" anisotropic=".55"/>
+  </shader>
+  <shader name="jade">
+    <principled_bsdf name="wax" base_color=".36 .88 .75" roughness=".26" coat_weight=".4"
+      subsurface_weight=".65" subsurface_scale=".31" subsurface_radius=".63 1 .86" subsurface_anisotropy=".25"/>
+  </shader>
+  <state shader="basin" dicing_rate="5" max_dicing_level="9" interpolation="smooth">
+    <mesh P="-6 0 -6  -6 0 6  6 0 6  6 0 -6" verts="0 1 2 3" nverts="4" UV="0 0  0 1  1 1  1 0"/>
+  </state>
+  <sphere shader="jade" center="0 1.16 0" radius=".91"/>
+  <state shader="brass">
+    <transform translate="0 1.16 0" rotate="39 0 0 1">
+      <curve name="ring" basis="bezier" steps="32" sides="16" caps="false" radius=".036"
+         P="1.64 0 0   1.64 0 .906   .906 0 1.64   0 0 1.64
+           -.906 0 1.64  -1.64 0 .906  -1.64 0 0
+           -1.64 0 -.906  -.906 0 -1.64  0 0 -1.64
+           .906 0 -1.64  1.64 0 -.906  1.64 0 0"/>
+      <sphere center="-1.64 0 0" radius=".125"/>
+      <sphere center="1.64 0 0" radius=".086"/>
+    </transform>
+    <transform translate="0 1.16 0" rotate="-31 0 0 1" scale="1.22">
+      <instance ref="ring"/>
+      <sphere center="1.55 0 -.538" radius=".055"/>
+      <sphere center="1.64 0 0" radius=".09"/>
+      <sphere center="-1.64 0 0" radius=".156"/>
+    </transform>
+    <sphere center="1.42 .165 -1" radius=".165"/>
+    <sphere center="-1.69 .26 .88" radius=".26"/>
+  </state>
+  <light type="area" position="-3 4 -3" direction="3 -3 3" size="2.75" strength="250 217 169"/>
+  <light type="area" position="1.5 2.7 2" direction="-1.5 -1.4 -2" size="1.65" strength="228 410 430"/>
+  <light type="area" position="4 1 -2" direction="-4 0 2" sizeu=".48" sizev="3.5" strength="90 45 21"/>
+</cycles>
