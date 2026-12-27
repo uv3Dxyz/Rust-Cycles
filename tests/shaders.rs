@@ -120,6 +120,50 @@ fn filtering_obeys_texture_boundaries() {
 #[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "requires Vulkan hardware"]
+fn shared_material_programs_keep_distinct_inputs() {
+    let noise = |socket: &str, scale: u32| {
+        format!(
+            r#"
+        <noise_texture name="n" dimensions="3" detail="2.25" scale="{scale}" distortion=".35"/>
+        <emission name="e"/>
+        <connect from="n {socket}" to="e color"/>
+        <connect from="e emission" to="output surface"/>"#
+        )
+    };
+    let plastic = |color: &str| {
+        format!(
+            r#"<principled_bsdf base_color="{color}" emission_color=".3 .5 1" emission_strength="0"/>"#
+        )
+    };
+    for (a, b) in [
+        (noise("color", 2), noise("fac", 4)),
+        (plastic("1 .2 .3"), plastic(".1 .5 1")),
+    ] {
+        let xml = format!(
+            r#"<cycles>
+          <camera type="orthographic" ortho_scale="2" width="12" height="12"/>
+          <integrator samples="4" max_bounce="2"/>
+          <background color="1"/>
+          <shader name="a">{a}</shader><shader name="b">{b}</shader>
+          <mesh shader="a" P="-1 -1 3 -1 1 3 0 1 3 0 -1 3" verts="0 1 2 3" nverts="4"/>
+          <mesh shader="b" P="0 -1 3 0 1 3 1 1 3 1 -1 3" verts="0 1 2 3" nverts="4"/>
+        </cycles>"#
+        );
+        let cpu = run(&xml, Device::Cpu);
+        assert_ne!(cpu.pixels()[0].color, cpu.pixels()[11].color);
+        for index in 0..adapters().unwrap().len() {
+            let gpu = run(&xml, Device::Gpu(index));
+            for (p, q) in cpu.pixels().iter().zip(gpu.pixels()) {
+                near(p.color, q.color, 0.001);
+                assert_eq!(p.alpha, q.alpha);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires Vulkan hardware"]
 fn extended_nodes_on_each_adapter() {
     let list = adapters().unwrap();
     assert!(!list.is_empty());

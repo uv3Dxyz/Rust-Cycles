@@ -248,8 +248,26 @@ impl Film {
     }
     /// Three edge-aware à trous iterations on the combined pass. Raw passes stay intact.
     pub fn denoise(&mut self) {
+        self.filter(false)
+    }
+
+    /// Smooth only indirect illumination, preserving primary emission,
+    /// highlights and direct shadows. Requires a full film. Uses CPU workers.
+    pub fn denoise_indirect(&mut self) {
+        if self.pixels.iter().all(|p| p.indirect == ZERO) {
+            return;
+        }
+        self.filter(true)
+    }
+
+    fn filter(&mut self, indirect: bool) {
         let w = self.width as i32;
-        let mut src: Vec<_> = self.pixels.iter().map(|p| p.color).collect();
+        let guide = if indirect { 10. } else { 6. };
+        let mut src: Vec<_> = self
+            .pixels
+            .iter()
+            .map(|p| if indirect { p.indirect } else { p.color })
+            .collect();
         let mut dst = vec![ZERO; src.len()];
         let variance: Vec<_> = self
             .pixels
@@ -257,7 +275,11 @@ impl Film {
             .map(|p| p.variance() / p.samples.max(1) as f32)
             .collect();
         let kernel = [1., 4., 6., 4., 1.];
-        for step in [1, 2, 4] {
+        for &step in if indirect {
+            &[1, 2][..]
+        } else {
+            &[1, 2, 4][..]
+        } {
             parallel_chunks(&mut dst, 0, 1024, |offset, chunk| {
                 for (j, out) in chunk.iter_mut().enumerate() {
                     let i = offset + j;
@@ -275,8 +297,8 @@ impl Film {
                             let j = (u + v * w) as usize;
                             let q = &self.pixels[j];
                             let noise = (variance[i] + variance[j]).max(0.).sqrt();
-                            let difference = (p.albedo - q.albedo).length() * 6.
-                                + (p.normal - q.normal).length() * 6.
+                            let difference = (p.albedo - q.albedo).length() * guide
+                                + (p.normal - q.normal).length() * guide
                                 + (p.depth - q.depth).abs()
                                     / (0.001 + p.depth * 0.03 * step as f32)
                                 + (src[i] - src[j]).length() / (0.04 + noise * 2.5)
@@ -294,7 +316,11 @@ impl Film {
             std::mem::swap(&mut src, &mut dst);
         }
         for (p, c) in self.pixels.iter_mut().zip(src) {
-            p.color = c;
+            p.color = if indirect {
+                p.direct + p.emission + p.environment + c
+            } else {
+                c
+            };
         }
     }
 }
@@ -512,4 +538,41 @@ pub fn render_progressive(
 }
 pub fn render(scene: &Scene, settings: &Settings) -> Result<Film, String> {
     render_progressive(scene, settings, settings.samples, |_, _| true)
+}
+#[test]
+fn filtering_indirect_preserves_direct_and_raw_passes() {
+    let mut film = Film {
+        width: 3,
+        height: 1,
+        pixels: vec![
+            Pixel {
+                samples: 16,
+                alpha: 1.,
+                m2: 1.,
+                ..Default::default()
+            };
+            3
+        ],
+    };
+    film.pixels[1].color = X * 10.;
+    film.denoise_indirect();
+    assert_eq!(film.pixels[1].color, X * 10.);
+    film.pixels[1].direct = X * 10.;
+    film.pixels[1].emission = Y;
+    film.pixels[1].indirect = Z * 0.1;
+    film.pixels[1].color += Y + Z * 0.1;
+    let raw = film.pixels.clone();
+    film.denoise_indirect();
+    let center = film.pixels[1].color;
+    assert_eq!((center.0, center.1), (10., 1.));
+    assert!(center.2 > 0. && center.2 < 0.1);
+    for (p, original) in film.pixels.iter().zip(raw) {
+        assert_eq!(
+            Pixel {
+                color: original.color,
+                ..*p
+            },
+            original
+        );
+    }
 }

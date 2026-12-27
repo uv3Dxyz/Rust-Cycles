@@ -247,18 +247,24 @@ impl Physical {
     pub fn info(&self) -> &Adapter {
         &self.adapter
     }
-    pub fn ray_query(&self, scene: &crate::Scene) -> bool {
-        // The first acceleration build on integrated drivers can dwarf a
-        // small render. Use the compute BVH for small instance workloads.
+    pub fn ray_query(&self, scene: &crate::Scene, settings: &crate::Settings) -> bool {
+        // A single BVH leaf costs less than building acceleration structures.
+        // Use compute for these scenes on all adapters. Some NVIDIA ray
+        // query pipelines also missed isolated, coplanar triangles here.
+        // On integrated drivers, amortize the more expensive first build
+        // over either more geometry, more instances or more paths.
+        let paths =
+            u64::from(settings.width) * u64::from(settings.height) * u64::from(settings.samples);
+        let threshold = if paths > 8 * 1024 * 1024 { 1024 } else { 32768 };
+        let triangles = scene
+            .objects
+            .iter()
+            .filter_map(|o| o.geometry.mesh.as_ref())
+            .map(|m| m.tris.len())
+            .sum::<usize>();
         self.adapter.ray_query
-            && (self.adapter.discrete
-                || scene
-                    .objects
-                    .iter()
-                    .filter_map(|o| o.geometry.mesh.as_ref())
-                    .map(|m| m.tris.len())
-                    .sum::<usize>()
-                    > 512)
+            && triangles > 4
+            && (self.adapter.discrete || scene.objects.len() > 128 || triangles > threshold)
     }
     pub fn session(
         &self,

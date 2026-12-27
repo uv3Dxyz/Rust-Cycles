@@ -39,6 +39,32 @@ struct Material<'a> {
     emission: E<'a>,
     albedo: E<'a>,
 }
+// Share one GGX lookup and lobe selection across dielectrics which
+// differ only in base color. Keep arbitrary base graphs inside their
+// own branches. Other materials retain their own closure evaluation.
+fn dielectric_key(shader: &Shader) -> Option<([u32; 3], bool)> {
+    let Node::Principled {
+        rough,
+        ior,
+        specular,
+        multi_ggx,
+        ..
+    } = &shader.root
+    else {
+        return None;
+    };
+    let scalar = |arg: &super::Input| match arg.as_ref() {
+        Value::Constant(v) => Some(v.luminance().to_bits()),
+        _ => None,
+    };
+    if !shader.simple_dielectric() {
+        return None;
+    }
+    Some((
+        [scalar(rough)?, scalar(ior)?, scalar(specular)?],
+        *multi_ggx,
+    ))
+}
 
 fn lattice<'a>(q: E<'a>, channel: usize) -> E<'a> {
     let k = q.k;
@@ -58,6 +84,65 @@ fn lattice<'a>(q: E<'a>, channel: usize) -> E<'a> {
     v.xor(v.shr(k.u(16))).float() * k.f(1. / u32::MAX as f32)
 }
 impl Compiler<'_> {
+    // A material set may use the same fractal with different coordinates
+    // and output sockets. Emit the parameters separately from the loops.
+    pub fn unlit<'a>(&mut self, shaders: &[Shader], id: E<'a>, c: Inputs<'a>) -> E<'a> {
+        let k = id.k;
+        let energy = k.v(ZERO).var();
+        let mut sets = std::collections::BTreeMap::new();
+        for (i, s) in shaders
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.emission_only())
+        {
+            if let Node::Emission(v, strength) = &s.root
+                && let Value::Noise(n) = v.as_ref()
+            {
+                let warp = !matches!(n.inputs[6].as_ref(),Value::Constant(v) if *v==ZERO);
+                sets.entry((n.dimensions, n.normalize, warp))
+                    .or_insert_with(Vec::new)
+                    .push((i, n, strength));
+            } else {
+                k.when(id.eq(k.u(i as u32)), || {
+                    energy.set(self.camera_emission(s, c))
+                });
+            }
+        }
+        for group in sets.values() {
+            let &(i, n, _) = &group[0];
+            if group.len() == 1 {
+                k.when(id.eq(k.u(i as u32)), || {
+                    energy.set(self.camera_emission(&shaders[i], c))
+                });
+                continue;
+            }
+            let selected = |i: usize| id.eq(k.u(i as u32));
+            let inputs = std::array::from_fn::<_, 7, _>(|_| k.v(ZERO).var());
+            let power = k.f(0.).var();
+            let color = k.u(0).var();
+            let active = group
+                .iter()
+                .map(|&(i, _, _)| selected(i))
+                .reduce(|a, b| a.or(b))
+                .unwrap();
+            k.when(active, || {
+                for &(i, noise, strength) in group {
+                    k.when(selected(i), || {
+                        for (out, v) in inputs.iter().zip(&noise.inputs) {
+                            out.set(self.value(v, c));
+                        }
+                        color.set(k.u(noise.color as u32));
+                        power.set(self.value(strength, c).lum());
+                    });
+                }
+                energy.set(
+                    n.device_channels(inputs.map(|v| v.get()), Some(color.get().eq(k.u(1))))
+                        * power.get(),
+                );
+            });
+        }
+        energy.get()
+    }
     pub fn emission<'a>(&mut self, shader: &Shader, c: Inputs<'a>) -> E<'a> {
         self.camera_emission(shader, c).max(c.wo.k.v(ZERO))
     }
@@ -489,7 +574,70 @@ impl Compiler<'_> {
             }
         }
     }
+    fn materials<'a>(
+        &mut self,
+        shaders: &[Shader],
+        id: E<'a>,
+        c: Inputs<'a>,
+        exposed: bool,
+        mut emit: impl FnMut(&mut Self, &Shader, Material<'a>),
+    ) {
+        let k = id.k;
+        let mut sets: Vec<Vec<usize>> = Vec::new();
+        let mut groups = HashMap::new();
+        for (i, s) in shaders.iter().enumerate() {
+            if exposed && !s.simple_dielectric() {
+                continue;
+            }
+            let index = dielectric_key(s)
+                .map_or(sets.len(), |key| *groups.entry(key).or_insert(sets.len()));
+            if index == sets.len() {
+                sets.push(Vec::new());
+            }
+            sets[index].push(i);
+        }
+        for group in sets {
+            let shader = &shaders[group[0]];
+            let selected = |i: usize| id.eq(k.u(i as u32));
+            let matches = group
+                .iter()
+                .map(|&i| selected(i))
+                .reduce(|a, b| a.or(b))
+                .unwrap();
+            k.when(matches, || {
+                let base = (group.len() > 1).then(|| {
+                    let value = k.v(ZERO).var();
+                    for &i in &group {
+                        let Node::Principled { base, .. } = &shaders[i].root else {
+                            unreachable!()
+                        };
+                        k.when(selected(i), || value.set(self.value(base, c)));
+                    }
+                    value.get()
+                });
+                let mut m = Material {
+                    sky_response: k.v(ZERO),
+                    holdout: k.f(0.),
+                    lobes: vec![],
+                    emission: k.v(ZERO),
+                    albedo: k.v(ZERO),
+                };
+                self.node_with_base(&shader.root, c, k.f(1.), &mut m, base);
+                emit(self, shader, m);
+            });
+        }
+    }
     fn node<'a>(&mut self, node: &Node, c: Inputs<'a>, w: E<'a>, m: &mut Material<'a>) {
+        self.node_with_base(node, c, w, m, None);
+    }
+    fn node_with_base<'a>(
+        &mut self,
+        node: &Node,
+        c: Inputs<'a>,
+        w: E<'a>,
+        m: &mut Material<'a>,
+        shared: Option<E<'a>>,
+    ) {
         let k = w.k;
         if matches!(node, Node::Principled { .. }) && self.ggx.is_none() {
             self.ggx = Some(self.data.len() as u32);
@@ -499,14 +647,17 @@ impl Compiler<'_> {
         let table = self.ggx;
         let (zero, one, black, white) = (k.f(0.), k.f(1.), k.v(ZERO), k.v(ONE));
         let mut get = |input: &Value| self.value(input, c);
-        let anisotropy = node.anisotropy().map(|(strength, rotation)| {
-            let a = get(strength).lum().clamp(-1., 1.);
-            let aspect = (one - k.f(0.9) * a.abs()).sqrt();
-            (
-                a.lt(zero).select(one / aspect, aspect),
-                get(rotation).lum() * k.f(TAU),
-            )
-        });
+        let anisotropy = node
+            .anisotropy()
+            .filter(|(strength, _)| !matches!(**strength,Value::Constant(v) if v==ZERO))
+            .map(|(strength, rotation)| {
+                let a = get(strength).lum().clamp(-1., 1.);
+                let aspect = (one - k.f(0.9) * a.abs()).sqrt();
+                (
+                    a.lt(zero).select(one / aspect, aspect),
+                    get(rotation).lum() * k.f(TAU),
+                )
+            });
         let mut add = |kind, color: E<'a>, alpha, f0, ior: E<'a>, dist: Distribution| {
             let eta = if kind == SCHLICK {
                 one / ior
@@ -639,7 +790,7 @@ impl Compiler<'_> {
                 let alpha = get(alpha).lum().clamp(0., 1.);
                 add(PASS, white * (w * (one - alpha)), zero, white, one, ggx);
                 let w = w * alpha;
-                let base = get(base).max(black);
+                let base = shared.unwrap_or_else(|| get(base)).max(black);
                 let metal = get(metal).lum().clamp(0., 1.);
                 let trans = get(transmission).lum().clamp(0., 1.);
                 let ior = get(ior).lum().max(k.f(0.001));
@@ -720,45 +871,42 @@ impl Compiler<'_> {
     // hemisphere for a constant world. Scene construction checks visibility.
     pub fn exposed<'a>(
         &mut self,
-        shader: &Shader,
+        shaders: &[Shader],
+        id: E<'a>,
         c: Inputs<'a>,
         direction: Option<E<'a>>,
-    ) -> (E<'a>, E<'a>, E<'a>) {
+        mut emit: impl FnMut(E<'a>, E<'a>, E<'a>),
+    ) {
         let k = c.wo.k;
         let black = k.v(ZERO);
-        let mut m = Material {
-            sky_response: black,
-            holdout: k.f(0.),
-            lobes: vec![],
-            emission: black,
-            albedo: black,
-        };
-        self.node(&shader.root, c, k.f(1.), &mut m);
-        let mut response = black;
-        if let Some(wi) = direction {
-            for l in m.lobes {
-                if l.kind == DIFFUSE {
-                    response = response + l.color * (wi.dot(c.hit.n).max(k.f(0.)) * k.f(1. / PI));
-                } else if l.kind == SCHLICK {
-                    let spec = Bsdf {
-                        holdout: m.holdout,
-                        anisotropy: None,
-                        kind: k.u(SCHLICK),
-                        color: l.color,
-                        n: c.hit.n,
-                        smooth_normal: None,
-                        f0: l.f0,
-                        alpha: l.alpha,
-                        eta: l.eta,
-                        beckmann: k.u(0).eq(k.u(1)),
-                        albedo: m.albedo,
-                        emission: black,
-                    };
-                    response = response + spec.eval(c.wo, wi).0;
+        self.materials(shaders, id, c, true, |_, _, m| {
+            let mut response = black;
+            if let Some(wi) = direction {
+                for l in m.lobes {
+                    if l.kind == DIFFUSE {
+                        response =
+                            response + l.color * (wi.dot(c.hit.n).max(k.f(0.)) * k.f(1. / PI));
+                    } else if l.kind == SCHLICK {
+                        let spec = Bsdf {
+                            holdout: m.holdout,
+                            anisotropy: None,
+                            kind: k.u(SCHLICK),
+                            color: l.color,
+                            n: c.hit.n,
+                            smooth_normal: None,
+                            f0: l.f0,
+                            alpha: l.alpha,
+                            eta: l.eta,
+                            beckmann: k.u(0).eq(k.u(1)),
+                            albedo: m.albedo,
+                            emission: black,
+                        };
+                        response = response + spec.eval(c.wo, wi).0;
+                    }
                 }
             }
-        }
-        (m.albedo, m.sky_response, response)
+            emit(m.albedo, m.sky_response, response);
+        });
     }
     pub fn shade<'a>(
         &mut self,
@@ -777,65 +925,57 @@ impl Compiler<'_> {
         let eta = k.f(1.).var();
         let beckmann = k.u(0).eq(k.u(1)).var();
         let mut directional = false;
+        let mut diffuse_only = true;
         let aspect = k.f(1.).var();
         let rotation = k.f(0.).var();
         let albedo = black.var();
         let holdout = k.f(0.).var();
         let emission = black.var();
-        for (i, shader) in shaders.iter().enumerate() {
-            k.when(id.eq(k.u(i as u32)), || {
-                if let Some(v) = &shader.normal {
-                    let mapped = self.value(v, c).unit();
-                    let valid = if shader.lambertian() {
-                        mapped.dot(mapped).gt(k.f(0.))
-                    } else {
-                        mapped.dot(c.wo).gt(k.f(0.))
-                    };
-                    n.set(valid.select(mapped, c.hit.n));
-                }
-                let mut m = Material {
-                    sky_response: black,
-                    holdout: k.f(0.),
-                    lobes: vec![],
-                    emission: black,
-                    albedo: black,
+        self.materials(shaders, id, c, false, |compiler, shader, m| {
+            if let Some(v) = &shader.normal {
+                let mapped = compiler.value(v, c).unit();
+                let valid = if shader.lambertian() {
+                    mapped.dot(mapped).gt(k.f(0.))
+                } else {
+                    mapped.dot(c.wo).gt(k.f(0.))
                 };
-                self.node(&shader.root, c, k.f(1.), &mut m);
-                albedo.set(m.albedo);
-                holdout.set(m.holdout);
-                emission.set(m.emission);
-                let weights: Vec<_> = m
-                    .lobes
-                    .iter()
-                    .map(|l| {
-                        let w = l.color.lum();
-                        if l.kind == SCHLICK {
-                            w * l.f0.lum().max(k.f(0.08))
-                        } else {
-                            w
-                        }
-                    })
-                    .collect();
-                let total = weights.iter().copied().fold(k.f(0.), |a, b| a + b);
-                let mut r = pick * total;
-                for (l, w) in m.lobes.iter().zip(weights) {
-                    k.when(r.ge(k.f(0.)).and(r.lt(w)), || {
-                        kind.set(k.u(l.kind));
-                        color.set(l.color * (total / w.max(k.f(1e-20))));
-                        alpha.set(l.alpha);
-                        f0.set(l.f0);
-                        eta.set(l.eta);
-                        beckmann.set(k.u(l.beck as u32).eq(k.u(1)));
-                        if let Some((a, r)) = l.anisotropy {
-                            directional = true;
-                            aspect.set(a);
-                            rotation.set(r);
-                        }
-                    });
-                    r = r - w;
-                }
-            });
-        }
+                n.set(valid.select(mapped, c.hit.n));
+            }
+            albedo.set(m.albedo);
+            holdout.set(m.holdout);
+            emission.set(m.emission);
+            let weights: Vec<_> = m
+                .lobes
+                .iter()
+                .map(|l| {
+                    let w = l.color.lum();
+                    if l.kind == SCHLICK {
+                        w * l.f0.lum().max(k.f(0.08))
+                    } else {
+                        w
+                    }
+                })
+                .collect();
+            let total = weights.iter().copied().fold(k.f(0.), |a, b| a + b);
+            let mut r = pick * total;
+            for (l, w) in m.lobes.iter().zip(weights) {
+                diffuse_only &= l.kind == DIFFUSE;
+                k.when(r.ge(k.f(0.)).and(r.lt(w)), || {
+                    kind.set(k.u(l.kind));
+                    color.set(l.color * (total / w.max(k.f(1e-20))));
+                    alpha.set(l.alpha);
+                    f0.set(l.f0);
+                    eta.set(l.eta);
+                    beckmann.set(k.u(l.beck as u32).eq(k.u(1)));
+                    if let Some((a, r)) = l.anisotropy {
+                        directional = true;
+                        aspect.set(a);
+                        rotation.set(r);
+                    }
+                });
+                r = r - w;
+            }
+        });
         let anisotropy = directional.then(|| {
             let normal = n.get();
             let t = c.hit.tangent - normal * normal.dot(c.hit.tangent);
@@ -850,7 +990,13 @@ impl Compiler<'_> {
         Bsdf {
             holdout: holdout.get(),
             anisotropy,
-            kind: kind.get(),
+            // A constant kind lets the driver eliminate all microfacet,
+            // transmission and transparent paths in diffuse scenes.
+            kind: if diffuse_only {
+                k.u(DIFFUSE)
+            } else {
+                kind.get()
+            },
             color: color.get(),
             n: n.get(),
             smooth_normal: shaders

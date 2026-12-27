@@ -126,12 +126,23 @@ impl Kernel {
         self.op(Op::Label, &[done]);
     }
     pub fn repeat<'a>(&'a self, test: impl FnOnce() -> E<'a>, body: impl FnOnce()) {
+        self.loop_with_control(test, body, 0)
+    }
+    pub fn compact_loop<'a>(&'a self, test: impl FnOnce() -> E<'a>, body: impl FnOnce()) {
+        self.loop_with_control(test, body, spirv::LoopControl::DONT_UNROLL.bits())
+    }
+    fn loop_with_control<'a>(
+        &'a self,
+        test: impl FnOnce() -> E<'a>,
+        body: impl FnOnce(),
+        control: u32,
+    ) {
         let (top, start, next, end) = (self.fresh(), self.fresh(), self.fresh(), self.fresh());
         self.op(Op::Branch, &[top]);
         self.op(Op::Label, &[top]);
         let cond = test();
         assert_eq!(cond.ty, BOOL);
-        self.op(Op::LoopMerge, &[end, next, 0]);
+        self.op(Op::LoopMerge, &[end, next, control]);
         self.op(Op::BranchConditional, &[cond.id, start, end]);
         self.op(Op::Label, &[start]);
         body();

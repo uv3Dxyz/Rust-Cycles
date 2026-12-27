@@ -1,5 +1,6 @@
-//! Compare a fixed-sample Rust render with a scene-linear reference.
+//! Compare a Rust render with a scene-linear reference.
 //! Creating the reference is independent of the renderer and this example.
+//! Separate jobs with --next to measure several scenes in a single process.
 use rust_cycles::{BlendOptions, Device, Image, Pass, Renderer, View, load_blend_with};
 use std::{env, path::Path, time::Instant};
 
@@ -8,14 +9,39 @@ fn elapsed(t: Instant) -> f64 {
 }
 
 fn main() -> Result<(), String> {
-    let mut args: Vec<_> = env::args().skip(1).collect();
-    let reuse = args.last().is_some_and(|s| s == "--reuse");
-    if reuse {
-        args.pop();
-    }
-    let [scene, reference, output, device, w, h, spp, repeats] = args.as_slice() else {
-        return Err("expected FILE.blend REFERENCE.exr OUTPUT.exr CPU|GPU:N WIDTH HEIGHT SAMPLES RUNS [--reuse]".into());
+    let args: Vec<_> = env::args().skip(1).collect();
+    let result = args.split(|s| s == "--next").try_for_each(compare);
+    rust_cycles::clear_gpu_cache();
+    result
+}
+
+fn compare(args: &[String]) -> Result<(), String> {
+    let (args, flags) = args.split_at(args.len().min(8));
+    let [scene, reference, output, device, w, h, spp, repeats] = args else {
+        return Err("expected FILE.blend REFERENCE.exr OUTPUT.exr CPU|GPU:N WIDTH HEIGHT SAMPLES RUNS [--reuse] [--adaptive=X] [--denoise|--denoise-indirect] [--next ...]".into());
     };
+    let mut reuse = false;
+    let mut filter = None;
+    let mut adaptive = None;
+    for flag in flags {
+        match flag.as_str() {
+            "--reuse" if !reuse => reuse = true,
+            "--denoise" | "--denoise-indirect" if filter.is_none() => filter = Some(flag.as_str()),
+            arg if adaptive.is_none() && arg.starts_with("--adaptive=") => {
+                adaptive = Some(
+                    arg[11..]
+                        .parse::<f32>()
+                        .map_err(|_| "invalid adaptive threshold")?,
+                )
+            }
+            _ => return Err(format!("invalid or repeated flag {flag}")),
+        }
+    }
+    println!(
+        "job {scene} {device} {spp} spp filter {} adaptive {}",
+        filter.unwrap_or("none"),
+        adaptive.unwrap_or(0.)
+    );
     if !output.ends_with(".exr")
         || reference == output
         || std::fs::canonicalize(reference)
@@ -61,32 +87,51 @@ fn main() -> Result<(), String> {
     s.transparent_bounces = 32;
     s.rr_start = 4;
     s.seed = 0;
-    s.adaptive_threshold = 0.;
+    s.adaptive_threshold = adaptive.unwrap_or(0.);
+    s.adaptive_min_samples = 16;
     let load_ms = elapsed(start);
     println!("load_ms {load_ms:.3}");
     let mut prepared = None;
     for i in 0..runs {
         let t = Instant::now();
-        let film = if reuse {
+        let prepare = || {
+            if filter.is_some() {
+                Renderer::new(&scene, &s)
+            } else {
+                Renderer::combined(&scene, &s)
+            }
+        };
+        let mut film = if reuse {
             if prepared.is_none() {
-                prepared = Some(Renderer::combined(&scene, &s)?);
+                prepared = Some(prepare()?);
             }
             prepared.as_mut().unwrap().render(s.seed)?
         } else {
-            Renderer::combined(&scene, &s)?.render(s.seed)?
+            prepare()?.render(s.seed)?
         };
+        match filter {
+            Some("--denoise-indirect") => film.denoise_indirect(),
+            Some(_) => film.denoise_on(dev)?,
+            None => {}
+        }
         let render_ms = elapsed(t);
         film.save(output, Pass::Combined, View::Linear, 0.)
             .map_err(|e| e.to_string())?;
         let total = elapsed(t);
         let count = film.total_samples();
-        if count != u64::from(width) * u64::from(height) * u64::from(samples) {
+        let pixels = u64::from(width) * u64::from(height);
+        let max = pixels * u64::from(samples);
+        let min = if s.adaptive_threshold > 0. {
+            pixels * u64::from(s.adaptive_min_samples.min(samples))
+        } else {
+            max
+        };
+        if !(min..=max).contains(&count) {
             return Err("unexpected sample count".into());
         }
         println!("run {i} render_ms {render_ms:.3} total_ms {total:.3} samples {count}");
     }
     drop(prepared);
-    rust_cycles::clear_gpu_cache();
     let actual = Image::read(Path::new(output), true)?;
     let (mut error, mut norm, mut alpha) = (0f64, 0f64, 0f64);
     for (&(a, x), &(b, y)) in actual.pixels.iter().zip(&expected.pixels) {

@@ -25,7 +25,7 @@ fn session(
     words: usize,
 ) -> Result<vulkan::Session, String> {
     let hardware =
-        s.hardware_ray_tracing && pass == BakePass::AmbientOcclusion && adapter.ray_query(scene);
+        s.hardware_ray_tracing && pass == BakePass::AmbientOcclusion && adapter.ray_query(scene, s);
     let mut packed = Packed::new(scene, hardware)?;
     let (address, first) = packed.geometry[object];
     let start = packed.data.len() as u32;

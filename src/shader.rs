@@ -468,10 +468,13 @@ impl Node {
     fn emissive(&self) -> bool {
         match self {
             Self::Mix(_, a, b) => a.emissive() || b.emissive(),
-            Self::Principled { emission, .. } => {
-                !matches!(**emission,Value::Constant(v) if v==ZERO)
+            Self::Principled {
+                emission, strength, ..
             }
-            Self::Emission(..) => true,
+            | Self::Emission(emission, strength) => {
+                !matches!(**emission,Value::Constant(v) if v==ZERO)
+                    && !matches!(**strength,Value::Constant(v) if v.luminance()==0.)
+            }
             _ => false,
         }
     }

@@ -10,6 +10,12 @@ fn scramble(mut x: u32) -> u32 {
 fn unit(x: u32) -> f32 {
     ((x >> 8) as f32) * (1. / 16777216.)
 }
+// Mirror the tail of each Sobol coordinate for the second half of the
+// unit interval. The leading four bits are unchanged. Lower bits balance
+// in every 16-sample block, reducing jitter of smooth texture gradients.
+fn folded(x: u32) -> u32 {
+    x ^ (0u32.wrapping_sub(x >> 31) >> 4)
+}
 
 /// Random streams depend only on the pixel and sample indices, never on a worker ID.
 pub(crate) struct Sampler {
@@ -98,8 +104,8 @@ impl PixelSampler {
             index: sample,
             state: scramble(key ^ sample.wrapping_mul(0x9e3779b9)),
             jitter: (
-                unit(sample.reverse_bits() ^ key),
-                unit(sobol_y(sample) ^ self.rotation),
+                unit(folded(sample.reverse_bits()) ^ key),
+                unit(folded(sobol_y(sample)) ^ self.rotation),
             ),
         }
     }

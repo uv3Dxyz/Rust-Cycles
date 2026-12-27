@@ -373,12 +373,21 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed, full: bool) -> Vec<
                                 && s.max_bounces > 0
                                 && s.clamp_direct <= 0.
                             {
+                                let complete = exposure.covers_camera(scene);
                                 k.when(obj.gt(k.u(0)).and(primary), || {
                                     let h = isect.surface(ray);
-                                    let face = (isect.tri - obj.word(41))
-                                        / k.u(super::pack::TRIANGLE_WORDS);
                                     let sky = exposure.sky;
-                                    k.when(h.front.and((obj + face).word(42).eq(k.u(1))), || {
+                                    // Closed shells have no other visible material.
+                                    // Always shade an opaque hit, including an exact
+                                    // edge tie reported with a reversed winding.
+                                    let visible = if complete {
+                                        primary
+                                    } else {
+                                        let face = (isect.tri - obj.word(41))
+                                            / k.u(super::pack::TRIANGLE_WORDS);
+                                        h.front.and((obj + face).word(42).eq(k.u(1)))
+                                    };
+                                    k.when(visible, || {
                                         let ctx = Inputs {
                                             hit: h,
                                             wo: -ray.d,
@@ -396,26 +405,19 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed, full: bool) -> Vec<
                                                 depth.get(),
                                             )
                                         });
-                                        for (i, shader) in scene
-                                            .shaders
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(_, s)| s.simple_dielectric())
-                                        {
-                                            k.when(obj.word(15).eq(k.u(i as u32)), || {
-                                                let (albedo, sky_response, bsdf) = compiler
-                                                    .exposed(
-                                                        shader,
-                                                        ctx,
-                                                        lamp.as_ref().map(|l| l.d),
-                                                    );
+                                        compiler.exposed(
+                                            &scene.shaders,
+                                            obj.word(15),
+                                            ctx,
+                                            lamp.as_ref().map(|l| l.d),
+                                            |albedo, sky_response, bsdf| {
                                                 let direct = lamp.as_ref().map_or(k.v(ZERO), |l| {
                                                     bsdf * l.energy / l.pdf.max(k.f(1e-20))
                                                 });
                                                 sample.direct.set(k.v(sky) * sky_response + direct);
                                                 sample.albedo.set(albedo);
-                                            });
-                                        }
+                                            },
+                                        );
                                         sample.alpha.set(k.f(1.));
                                         sample.normal.set(h.n);
                                         sample.depth.set(isect.t);
@@ -425,6 +427,10 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed, full: bool) -> Vec<
                                         active.set(k.u(0).eq(k.u(1)));
                                     });
                                 });
+                                if complete {
+                                    active.set(k.u(0).eq(k.u(1)));
+                                    return;
+                                }
                             }
                             k.when(obj.gt(k.u(0)).and(active.get()), || {
                                 let h = isect.surface(ray);
@@ -438,21 +444,11 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed, full: bool) -> Vec<
                                 if unlit {
                                     // Emission is terminal. Skip lobe selection, direct
                                     // lighting, secondary rays and the bounce sampler.
-                                    let energy = k.v(ZERO).var();
-                                    for (i, shader) in scene
-                                        .shaders
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, shader)| shader.emission_only())
-                                    {
-                                        k.when(obj.word(15).eq(k.u(i as u32)), || {
-                                            energy.set(compiler.camera_emission(shader, ctx));
-                                        });
-                                    }
+                                    let energy = compiler.unlit(&scene.shaders, obj.word(15), ctx);
                                     sample.emission.set(
                                         h.front
                                             .or(obj.word(18).eq(k.u(0)))
-                                            .select(energy.get(), k.v(ZERO)),
+                                            .select(energy, k.v(ZERO)),
                                     );
                                     sample.alpha.set(k.f(1.));
                                     sample.normal.set(h.n);
@@ -723,7 +719,7 @@ impl Prepared {
         let pool = super::tiles::Pool::new(count, stride(full), &indices, |index, words| {
             let adapter = devices.get(index)?;
             let mut packed =
-                Packed::new(scene, s.hardware_ray_tracing && adapter.ray_query(scene))?;
+                Packed::new(scene, s.hardware_ray_tracing && adapter.ray_query(scene, s))?;
             let code = program(scene, s, &mut packed, full);
             adapter.session(&code, &packed.data, words, &packed.rt)
         })?;

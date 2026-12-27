@@ -60,12 +60,13 @@ impl<'a> Rng<'a> {
             index: sample,
             state: scramble(key.xor(sample * k.u(0x9e3779b9))).var(),
         };
-        let jx = uniform(sample.reverse().xor(key));
+        let folded = |x: E<'a>| x.xor((k.u(0) - x.shr(k.u(31))).shr(k.u(4)));
+        let jx = uniform(folded(sample.reverse()).xor(key));
         let mut y = sample;
         for (shift, mask) in crate::sampling::SOBOL_STAGES {
             y = y.xor(y.shr(k.u(shift)).bitand(k.u(mask)));
         }
-        let jy = uniform(y.reverse().xor(scramble(key.xor(k.u(931)))));
+        let jy = uniform(folded(y.reverse()).xor(scramble(key.xor(k.u(931)))));
         let (w, h) = (settings.width, settings.height);
         let x = (pixel.modulo(k.u(w)).float() + jx) / k.f(w as f32);
         let y = ((pixel / k.u(w)).float() + jy) / k.f(h as f32);

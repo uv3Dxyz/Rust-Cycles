@@ -7,6 +7,8 @@ use super::{Context, Input, Vec3, ops::Scalar};
 #[cfg(feature = "vulkan")]
 use crate::gpu::ir::E;
 use std::array::from_fn;
+#[cfg(target_arch = "x86_64")]
+mod avx;
 
 pub(super) struct Noise {
     pub dimensions: usize,
@@ -128,17 +130,26 @@ impl Noise {
             _ => unreachable!(),
         }
     }
-    fn texture<const N: usize>(
+    fn texture<const N: usize>(&self, p: [f32; N], args: [f32; 4]) -> Vec3 {
+        #[cfg(target_arch = "x86_64")]
+        if N >= 3 {
+            return avx::texture(self, p, args);
+        }
+        self.texture_with(p, args, perlin)
+    }
+    #[inline(always)]
+    fn texture_with<const N: usize>(
         &self,
         mut p: [f32; N],
         [detail, rough, lac, dist]: [f32; 4],
+        evaluate: impl Fn([f32; N]) -> f32,
     ) -> Vec3 {
         let shift = |p: [f32; N], seed| {
             let v = offset::<N>(seed);
             from_fn(|i| p[i] + v[i])
         };
         if dist != 0. {
-            p = from_fn(|i| p[i] + dist * perlin(shift(p, i)));
+            p = from_fn(|i| p[i] + dist * evaluate(shift(p, i)));
         }
         let channel = |point: [f32; N]| {
             let mut amp = 1.;
@@ -147,7 +158,7 @@ impl Noise {
             let mut sum = 0.;
             let finish = |s: f32, w: f32| if self.normalize { 0.5 * s / w + 0.5 } else { s };
             for _ in 0..=detail as u32 {
-                sum += amp * perlin(point.map(|x| x * freq));
+                sum += amp * evaluate(point.map(|x| x * freq));
                 weight += amp;
                 amp *= rough;
                 freq *= lac;
@@ -157,7 +168,7 @@ impl Noise {
             if f == 0. {
                 a
             } else {
-                let b = finish(sum + amp * perlin(point.map(|x| x * freq)), weight + amp);
+                let b = finish(sum + amp * evaluate(point.map(|x| x * freq)), weight + amp);
                 a + (b - a) * f
             }
         };
@@ -185,7 +196,7 @@ fn device_perlin<'a, const N: usize>(p: [E<'a>; N]) -> E<'a> {
     let blend = frac.map(fade);
     let corner = k.u(0).var();
     let sum = zero.var();
-    k.repeat(
+    k.compact_loop(
         || corner.get().lt(k.u(1 << N)),
         || {
             let bit: [E; N] = from_fn(|i| corner.get().shr(k.u(i as u32)).modulo(k.u(2)).float());
@@ -204,6 +215,13 @@ fn device_perlin<'a, const N: usize>(p: [E<'a>; N]) -> E<'a> {
 #[cfg(feature = "vulkan")]
 impl Noise {
     pub fn device<'a>(&self, [v, w, scale, detail, rough, lac, dist]: [E<'a>; 7]) -> E<'a> {
+        self.device_channels([v, w, scale, detail, rough, lac, dist], None)
+    }
+    pub fn device_channels<'a>(
+        &self,
+        [v, w, scale, detail, rough, lac, dist]: [E<'a>; 7],
+        color: Option<E<'a>>,
+    ) -> E<'a> {
         let p = v * scale.lum();
         let w = w.lum() * scale.lum();
         let args = [
@@ -213,10 +231,10 @@ impl Noise {
             dist.lum(),
         ];
         match self.dimensions {
-            1 => self.device_texture([w], args),
-            2 => self.device_texture([p.x(), p.y()], args),
-            3 => self.device_texture([p.x(), p.y(), p.z()], args),
-            4 => self.device_texture([p.x(), p.y(), p.z(), w], args),
+            1 => self.device_texture([w], args, color),
+            2 => self.device_texture([p.x(), p.y()], args, color),
+            3 => self.device_texture([p.x(), p.y(), p.z()], args, color),
+            4 => self.device_texture([p.x(), p.y(), p.z(), w], args, color),
             _ => unreachable!(),
         }
     }
@@ -224,14 +242,31 @@ impl Noise {
         &self,
         mut p: [E<'a>; N],
         [detail, rough, lac, dist]: [E<'a>; 4],
+        color: Option<E<'a>>,
     ) -> E<'a> {
         let k = p[0].k;
         let (zero, one) = (k.f(0.), k.f(1.));
         if !matches!(&*self.inputs[6],super::Value::Constant(v) if *v==super::ZERO) {
-            p = from_fn(|i| {
-                let shift = offset::<N>(i);
-                p[i] + dist * device_perlin::<N>(from_fn(|j| p[j] + k.f(shift[j])))
-            });
+            let warped = p.map(E::var);
+            let index = k.u(0).var();
+            k.compact_loop(
+                || index.get().lt(k.u(N as u32)),
+                || {
+                    let i = index.get();
+                    let shifted = from_fn(|j| {
+                        p[j] + (1..N).fold(k.f(offset::<N>(0)[j]), |prev, axis| {
+                            i.eq(k.u(axis as u32))
+                                .select(k.f(offset::<N>(axis)[j]), prev)
+                        })
+                    });
+                    let delta = dist * device_perlin::<N>(shifted);
+                    for (j, v) in warped.iter().enumerate() {
+                        v.set(i.eq(k.u(j as u32)).select(p[j] + delta, v.get()));
+                    }
+                    index.add(k.u(1));
+                },
+            );
+            p = warped.map(|v| v.get());
         }
         let channel = |point: [E<'a>; N]| {
             let (amp, freq, weight, sum, prev) =
@@ -244,7 +279,7 @@ impl Noise {
                     s
                 }
             };
-            k.repeat(
+            k.compact_loop(
                 || i.get().le(k.u(15)).and(i.get().float().lt(detail + one)),
                 || {
                     prev.set(finish(sum.get(), weight.get().max(one)));
@@ -261,15 +296,33 @@ impl Noise {
                 .eq(zero)
                 .select(last, prev.get().mix(last, detail.frac()))
         };
-        let r = channel(p);
-        if self.color {
-            let other = |seed| {
-                let off = offset::<N>(seed);
-                channel(from_fn(|i| p[i] + k.f(off[i])))
-            };
-            k.xyz(r, other(N), other(N + 1))
+        if self.color || color.is_some() {
+            // Share the entire fBM loop across color channels. Duplicating
+            // each nested loop makes first-time shader compilation costly.
+            let rgb = [zero.var(), zero.var(), zero.var()];
+            let index = k.u(0).var();
+            let green = offset::<N>(N);
+            let blue = offset::<N>(N + 1);
+            let channels = color.map_or(k.u(3), |rgb| rgb.select(k.u(3), k.u(1)));
+            k.compact_loop(
+                || index.get().lt(channels),
+                || {
+                    let i = index.get();
+                    let v = channel(from_fn(|j| {
+                        p[j] + i
+                            .eq(k.u(0))
+                            .select(zero, i.eq(k.u(1)).select(k.f(green[j]), k.f(blue[j])))
+                    }));
+                    for (j, out) in rgb.iter().enumerate() {
+                        out.set(i.eq(k.u(j as u32)).select(v, out.get()));
+                    }
+                    index.add(k.u(1));
+                },
+            );
+            let result = k.xyz(rgb[0].get(), rgb[1].get(), rgb[2].get());
+            color.map_or(result, |c| c.select(result, rgb[0].get().splat()))
         } else {
-            r.splat()
+            channel(p).splat()
         }
     }
 }
@@ -283,6 +336,11 @@ mod tests {
             let d = from_fn(|i| 0.125 * i as f32 - 0.375);
             assert_eq!(dot(cell.map(|v| v as i32 as u32), d), gradient(cell, d));
             assert_eq!(perlin(cell), 0.);
+            #[cfg(target_arch = "x86_64")]
+            if N >= 3 {
+                let point = from_fn::<_, N, _>(|i| cell[i] * 0.473 + d[i]);
+                assert_eq!(avx::evaluate(point), perlin(point));
+            }
         }
     }
     #[test]
@@ -291,6 +349,24 @@ mod tests {
         check::<2>();
         check::<3>();
         check::<4>();
+    }
+    #[test]
+    fn packed_noise_preserves_the_scalar_fractal() {
+        let noise = Noise {
+            dimensions: 4,
+            color: true,
+            normalize: true,
+            inputs: from_fn(|_| super::super::constant(crate::ZERO)),
+        };
+        for p in [[0.227, -0.01, 2.4, -5.], [100_001., -1_000_002., -0.8, 0.]] {
+            for args in [
+                [0., 0., 1., 0.],
+                [8.25, 0.83, 1.9, 0.57],
+                [15., 0.65, 2., 5.],
+            ] {
+                assert_eq!(noise.texture(p, args), noise.texture_with(p, args, perlin));
+            }
+        }
     }
     #[test]
     fn fractional_detail_blends_normalized_octaves() {

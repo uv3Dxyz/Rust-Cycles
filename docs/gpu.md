@@ -22,7 +22,11 @@ Use `--compute-only` or set `settings.hardware_ray_tracing = false` to trace all
 
 ## Startup and reuse
 
-On integrated GPUs, scenes with up to 512 triangles across mesh instances use compute traversal. This avoids an expensive first acceleration build on the tested Radeon. The threshold is a heuristic. Larger scenes and discrete GPUs still use hardware ray queries when eligible.
+The CLI starts enumerating adapters while loading the scene for GPU and automatic device selection. Library callers can call `adapters()` during import to overlap the same work. The benchmark includes enumeration in the first render.
+
+Meshes totaling up to four triangles use compute traversal on all adapters. They fit in one BVH leaf and hardware ray queries missed isolated faces on some runs. Integrated GPUs also use compute for scenes with up to 128 objects and up to 32,768 triangles across instances. Above 8,388,608 requested camera samples, the integrated triangle limit falls to 1,024. The thresholds are heuristics. They trade the cost of building acceleration structures against slower traversal on subsequent images. Other eligible scenes use hardware ray queries unless disabled.
+
+The Rust shader compiler shares dielectric lighting across materials with matching surface parameters and shares fractal loops across compatible noise outputs. It can omit the general bounce code for closed, convex dielectric meshes when every potentially visible front face has a clear outward hemisphere under a uniform sky. An open mesh, a near plane that may clip a shell or a moving camera keeps the general fallback.
 
 The Vulkan backend retains device enumeration and up to four idle logical devices per process. Each active renderer owns its queue and buffers. Reusing the same `Renderer` also retains its uploaded scene, acceleration structures and pipeline. Once renderers have been dropped, call `rust_cycles::clear_gpu_cache()` to release idle devices and refresh enumeration on the next use. The CLI does this before exit. Clearing the pool leaves active renderers and files on disk intact.
 

@@ -42,7 +42,9 @@ cargo tree --offline
 
 The ignored tests require at least one real Vulkan GPU. The CLI accepts options before or after a scene path. The default output file is overwritten on subsequent runs. For a quick preview, use `--width 320 --height 200 -s 8`. For adaptive rendering, try `--adaptive 0.025 --samples 256`. Use `--threads 0` for automatic CPU parallelism. A fixed seed produces the same CPU samples across thread counts and progress intervals on a given build.
 
-The [quality and performance comparison](docs/quality-performance.md) measures both renderers against independent high-sample references and reports startup separately. See the [earlier timings](docs/cycles-comparison.md) for the previous fixed-sample comparison and the [Blender regression results](docs/blend-verification.md) for CPU and GPU consistency on 35 imported scenes. The [GPU guide](docs/gpu.md#startup-and-reuse) explains pipeline caching and startup profiling.
+For noisy secondary lighting, `--denoise-indirect` filters indirect illumination on the CPU and keeps direct highlights, emission and shadows intact. It requires the full film, even for combined output. The library equivalent is `Film::denoise_indirect` after rendering with `Renderer::new`. The existing `--denoise` option filters the whole combined image. Neither filter changes the raw lighting passes.
+
+The [quality and performance comparison](docs/quality-performance.md) reports matched-error timings, unfiltered CPU controls and independent cold GPU launches. See the [earlier timings](docs/cycles-comparison.md) for the previous fixed-sample comparison and the [Blender regression results](docs/blend-verification.md) for CPU and GPU consistency on 35 imported scenes. The [GPU guide](docs/gpu.md#startup-and-reuse) explains pipeline caching and startup profiling.
 
 ## Examples
 

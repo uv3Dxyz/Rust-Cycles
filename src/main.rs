@@ -25,6 +25,7 @@ Without a scene, render the embedded chess scene with filmic display and denoisi
                             uv, object, material, all (EXR)
       --transparent         Hide world on camera rays
       --denoise             Filter the combined pass
+      --denoise-indirect    Filter indirect illumination only (CPU filter)
       --no-denoise          Leave the combined pass unfiltered
       --batch N             Progress update interval in samples
       --device NAME         AUTO (default), CPU, GPU, GPU:N or GPU:ALL
@@ -43,6 +44,7 @@ fn run() -> Result<(), String> {
     let mut view = None;
     let mut pass = Pass::Combined;
     let (mut transparent, mut denoise) = (false, None);
+    let mut indirect = false;
     let mut batch = 16;
     let mut device = Device::Auto;
     let mut hardware = true;
@@ -65,7 +67,10 @@ fn run() -> Result<(), String> {
             "--scene" => scene_name = Some(value()?),
             "--camera" => camera_name = Some(value()?),
             "--list-scenes" => list_scenes = true,
-            "--denoise" => denoise = Some(true),
+            "--denoise" | "--denoise-indirect" => {
+                denoise = Some(true);
+                indirect = arg == "--denoise-indirect";
+            }
             "--no-denoise" => denoise = Some(false),
             "--batch" => batch = value()?.parse().map_err(|_| "invalid batch size")?,
             "--compute-only" => hardware = false,
@@ -189,39 +194,51 @@ fn run() -> Result<(), String> {
     {
         return Err("--pass all requires an .exr output".into());
     }
-    let (scene, mut s) = if let Some(path) = input {
-        if is_blend {
-            let dim = |key: &str| {
-                overrides
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.parse().map_err(|_| format!("invalid {key} '{v}'")))
-                    .transpose()
-            };
-            let opts = BlendOptions {
-                scene: scene_name.as_deref(),
-                camera: camera_name.as_deref(),
-                width: dim("--width")?,
-                height: dim("--height")?,
-            };
-            let (scene, settings, report) = load_blend_with(path, opts)?;
-            eprintln!(
-                "Blender {}.{}, scene '{}'",
-                report.version / 100,
-                report.version % 100,
-                report.scene_name
-            );
-            for w in report.warnings {
-                eprintln!("Warning: {w}");
+    let read_scene = || {
+        if let Some(path) = input {
+            if is_blend {
+                let dim = |key: &str| {
+                    overrides
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.parse().map_err(|_| format!("invalid {key} '{v}'")))
+                        .transpose()
+                };
+                let opts = BlendOptions {
+                    scene: scene_name.as_deref(),
+                    camera: camera_name.as_deref(),
+                    width: dim("--width")?,
+                    height: dim("--height")?,
+                };
+                let (scene, settings, report) = load_blend_with(path, opts)?;
+                eprintln!(
+                    "Blender {}.{}, scene '{}'",
+                    report.version / 100,
+                    report.version % 100,
+                    report.scene_name
+                );
+                for w in report.warnings {
+                    eprintln!("Warning: {w}");
+                }
+                Ok((scene, settings))
+            } else {
+                load(path)
             }
-            (scene, settings)
         } else {
-            load(path)?
+            parse_scene(include_str!("../scenes/chess.xml"), ".")
         }
-    } else {
-        parse_scene(include_str!("../scenes/chess.xml"), ".")?
     };
+    // Enumerate adapters while parsing the file and building CPU geometry.
+    // A failed probe is retried by normal renderer setup, which handles
+    // explicit device errors and automatic CPU fallback. Always join on
+    // import errors, before the CLI releases the device pool.
+    let (scene, mut s) = std::thread::scope(|scope| {
+        if cfg!(feature = "vulkan") && device != Device::Cpu {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, adapters);
+        }
+        read_scene()
+    })?;
     for (flag, v) in overrides {
         let invalid = |_| format!("invalid {flag} '{v}'");
         match flag.as_str() {
@@ -283,7 +300,7 @@ fn run() -> Result<(), String> {
         let mode =
             if a.ray_query && hardware && matches!(baking, None | Some(BakePass::AmbientOcclusion))
             {
-                ", ray queries enabled"
+                ", ray queries supported"
             } else {
                 ", compute"
             };
@@ -312,7 +329,9 @@ fn run() -> Result<(), String> {
             })?
     };
     drop(renderer);
-    if denoise {
+    if denoise && indirect {
+        film.denoise_indirect();
+    } else if denoise {
         film.denoise_on(s.device)?;
     }
     film.save(&output, pass, view, s.exposure)

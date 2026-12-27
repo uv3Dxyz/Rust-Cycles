@@ -196,6 +196,76 @@ pub(crate) struct Exposure {
     pub sky: Vec3,
     pub faces: Vec<Vec<bool>>,
 }
+#[cfg(feature = "vulkan")]
+impl Exposure {
+    // For a closed convex shell viewed from outside, the first intersection
+    // must be a front face. Check that *all* such faces support the scene
+    // before omitting the fallback path from the compute shader.
+    pub fn covers_camera(&self, scene: &Scene) -> bool {
+        let camera = &scene.camera;
+        if camera.motion != ZERO
+            || camera.aperture != 0.
+            || !matches!(
+                camera.projection,
+                crate::Projection::Perspective | crate::Projection::Orthographic
+            )
+        {
+            return false;
+        }
+        let eye = camera.transform.t;
+        let axis = camera.transform.z.unit();
+        let ortho = matches!(camera.projection, crate::Projection::Orthographic);
+        if ortho && (axis.dot(camera.transform.x) != 0. || axis.dot(camera.transform.y) != 0.) {
+            return false;
+        }
+        for (i, obj) in scene.objects.iter().enumerate() {
+            if !obj.camera_visible {
+                continue;
+            }
+            let Some(mesh) = &obj.geometry.mesh else {
+                return false;
+            };
+            let mut edges = std::collections::HashSet::new();
+            let mut outside = false;
+            for (j, tri) in mesh.tris.iter().enumerate() {
+                let p = tri.v.map(|v| v.position);
+                let key = |v: Vec3| [v.0, v.1, v.2].map(f32::to_bits);
+                for e in 0..3 {
+                    if !edges.insert((key(p[e]), key(p[(e + 1) % 3]))) {
+                        return false;
+                    }
+                }
+                // Every local triangle is an outward supporting half-space.
+                let plane = p[0].dot(tri.ng);
+                if p.iter().any(|v| v.dot(tri.ng) != plane)
+                    || mesh
+                        .tris
+                        .iter()
+                        .any(|t| t.v.iter().any(|v| v.position.dot(tri.ng) > plane))
+                {
+                    return false;
+                }
+                let n = obj.inverse.transpose_vector(tri.ng).unit();
+                let distance = (eye - obj.transform.point(p[0])).dot(n);
+                let visible = if ortho { -axis.dot(n) } else { distance };
+                if visible > 0. && !self.faces[i][j] {
+                    return false;
+                }
+                outside |= distance > camera.near + 1e-4;
+                if ortho
+                    && p.iter()
+                        .any(|&v| (obj.transform.point(v) - eye).dot(axis) <= camera.near + 1e-4)
+                {
+                    return false;
+                }
+            }
+            if (!ortho && !outside) || edges.iter().any(|&(a, b)| !edges.contains(&(b, a))) {
+                return false;
+            }
+        }
+        true
+    }
+}
 // A flat face whose plane supports the entire scene cannot be occluded in
 // its outward hemisphere. Keep the general tracer for the reverse side,
 // non-supporting faces, non-rigid scenes and larger triangle counts.
@@ -323,6 +393,13 @@ impl Scene {
         self.occluded_except(ray, end, usize::MAX)
     }
     pub(crate) fn occluded_except(&self, ray: Ray, end: f32, skip: usize) -> bool {
+        if self.objects.len() <= 4 {
+            return self
+                .objects
+                .iter()
+                .enumerate()
+                .any(|(i, o)| i != skip && o.occludes(ray, end));
+        }
         self.tree.any(ray, end, |i| {
             i != skip && self.objects[i].occludes(ray, end)
         })
@@ -337,13 +414,26 @@ impl Scene {
         camera: bool,
         skip: usize,
     ) -> Option<Hit<'_>> {
-        let (distance, (id, surface)) = self.tree.closest(ray, end, |i, end| {
+        let visit = |i: usize, end| {
             let obj = &self.objects[i];
             if i == skip || (camera && !obj.camera_visible) {
                 return None;
             }
             obj.intersect(ray, end).map(|(t, h)| (t, (i, h)))
-        })?;
+        };
+        let (distance, (id, surface)) = if self.objects.len() <= 4 {
+            let mut result = None;
+            let mut best = end;
+            for i in 0..self.objects.len() {
+                if let Some(h) = visit(i, best) {
+                    best = h.0;
+                    result = Some(h);
+                }
+            }
+            result
+        } else {
+            self.tree.closest(ray, end, visit)
+        }?;
         Some(Hit {
             id,
             face: match surface {
@@ -487,6 +577,46 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zero_strength_does_not_create_lights() {
+        let xml = r#"<cycles>
+            <background color="1"/>
+            <shader name="m"><principled_bsdf emission_color=".3 .5 1" emission_strength="0"/></shader>
+            <mesh shader="m" P="-1 -1 3 -1 1 3 1 1 3" verts="0 1 2" nverts="3"/>
+        </cycles>"#;
+        let (s, _) = crate::parse_scene(xml, ".").unwrap();
+        assert!(s.emitters.is_empty());
+        assert!(s.exposed_sky.is_some());
+        let (s, _) =
+            crate::parse_scene(&xml.replace("strength=\"0\"", "strength=\"1\""), ".").unwrap();
+        assert_eq!(s.emitters.len(), 1);
+        assert!(s.exposed_sky.is_none());
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn sky_specialization_requires_a_closed_front_visible_shell() {
+        let cube = r#"<cycles><background color="1"/>
+            <shader name="m"><principled_bsdf base_color=".6"/></shader>
+            <mesh shader="m" P="-1 -1 3 1 -1 3 1 1 3 -1 1 3 -1 -1 5 1 -1 5 1 1 5 -1 1 5"
+              verts="0 3 2 1 4 5 6 7 0 1 5 4 1 2 6 5 2 3 7 6 3 0 4 7" nverts="4 4 4 4 4 4"/>
+            </cycles>"#;
+        let (mut scene, _) = crate::parse_scene(cube, ".").unwrap();
+        let eligible = |s: &Scene| s.exposed_sky.as_ref().unwrap().covers_camera(s);
+        assert!(eligible(&scene));
+        scene.camera.near = 3.5;
+        assert!(!eligible(&scene));
+        scene.camera.near = 0.1;
+        scene.camera.transform.t = Z * 4.;
+        assert!(!eligible(&scene));
+        scene.camera.transform.t = ZERO;
+        scene.camera.aperture = 0.2;
+        assert!(!eligible(&scene));
+        let open = cube
+            .replace("3 0 4 7\"", "\"")
+            .replace("4 4 4 4 4 4", "4 4 4 4 4");
+        assert!(!eligible(&crate::parse_scene(&open, ".").unwrap().0));
+    }
     #[test]
     fn preintegrated_sky_requires_unobstructed_front_hemisphere() {
         let xml = r#"<cycles>
