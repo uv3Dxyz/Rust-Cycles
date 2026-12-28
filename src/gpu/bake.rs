@@ -37,8 +37,7 @@ fn session(
         data: &mut packed.data,
         images: HashMap::new(),
     };
-    let mut kernel = Kernel::new();
-    kernel.ray_table = packed.rt.lookup;
+    let kernel = Kernel::for_scene(scene, packed.rt.lookup);
     let k = &kernel;
     let pixel = k.index() + k.param(0);
     k.when(pixel.lt(k.param(1)), || {
@@ -144,28 +143,30 @@ pub(crate) fn run(
     let mut pixels = vec![Pixel::default(); count];
     pool.tiles(&mut pixels, |worker, start, tile| {
         let len = tile.len() * 4;
-        if !worker.fresh {
-            worker.session.write_film(|words| words[..len].fill(0))?;
-        }
-        worker.fresh = false;
-        worker
-            .session
-            .advance(start, start + tile.len() as u32, 0, samples, 32)?;
-        worker.session.read(0..len, |words| {
-            for (p, w) in tile.iter_mut().zip(words.as_chunks::<4>().0) {
-                let color = Vec3(
-                    f32::from_bits(w[0]),
-                    f32::from_bits(w[1]),
-                    f32::from_bits(w[2]),
-                ) / samples as f32;
-                *p = Pixel {
-                    color,
-                    samples: w[3],
-                    alpha: if w[3] > 0 { 1. } else { 0. },
-                    ..Default::default()
-                };
-            }
-        })?;
+        // Uncovered texels receive no shader writes. AO also accumulates
+        // from the existing buffer contents, including on the first tile.
+        worker.session.write_film(|words| words[..len].fill(0))?;
+        worker.session.advance(
+            start..start + tile.len() as u32,
+            0..samples,
+            32,
+            len,
+            |words| {
+                for (p, w) in tile.iter_mut().zip(words.as_chunks::<4>().0) {
+                    let color = Vec3(
+                        f32::from_bits(w[0]),
+                        f32::from_bits(w[1]),
+                        f32::from_bits(w[2]),
+                    ) / samples as f32;
+                    *p = Pixel {
+                        color,
+                        samples: w[3],
+                        alpha: if w[3] > 0 { 1. } else { 0. },
+                        ..Default::default()
+                    };
+                }
+            },
+        )?;
         Ok(())
     })?;
     if pixels

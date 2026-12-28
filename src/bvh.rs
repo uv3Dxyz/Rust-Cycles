@@ -41,9 +41,6 @@ impl Bounds {
     }
     #[inline]
     fn entry(self, ray: Ray, inv: Vec3, end: f32) -> f32 {
-        if !inv.finite() {
-            return self.parallel_entry(ray, inv, end);
-        }
         // Non-parallel rays have finite reciprocals. Use ordered comparisons
         // in this hot loop and keep the on-plane case in parallel_entry.
         let a = (self.lo - ray.o) * inv;
@@ -57,7 +54,7 @@ impl Bounds {
         let far = min(min(end, max(a.0, b.0)), min(max(a.1, b.1), max(a.2, b.2)));
         if far >= near { near } else { f32::INFINITY }
     }
-    fn parallel_entry(self, ray: Ray, inv: Vec3, mut end: f32) -> f32 {
+    fn parallel_entry(self, ray: Ray, mut end: f32) -> f32 {
         let mut start = ray.min;
         for i in 0..3 {
             if ray.d[i] == 0. {
@@ -66,8 +63,10 @@ impl Bounds {
                 }
                 continue;
             }
-            let a = (self.lo[i] - ray.o[i]) * inv[i];
-            let b = (self.hi[i] - ray.o[i]) * inv[i];
+            // A nonzero subnormal direction can have an infinite
+            // reciprocal. Divide directly so an on-plane origin gives 0.
+            let a = (self.lo[i] - ray.o[i]) / ray.d[i];
+            let b = (self.hi[i] - ray.o[i]) / ray.d[i];
             start = start.max(a.min(b));
             end = end.min(a.max(b));
         }
@@ -100,7 +99,12 @@ impl Bvh {
                 count,
             } = tree.nodes[id];
             let start = data.len();
-            let (a, b) = (bounds.lo, bounds.hi);
+            // GPU traversal substitutes 1e-37 for a near-zero direction.
+            // Over a ray of length 1e30 that can shift a parallel slab
+            // test by up to 2e-7. Pad once here, rounded outwards even at
+            // large coordinates, instead of adding margins at every visit.
+            let a = bounds.lo.map(|v| (v - 3e-7).next_down());
+            let b = bounds.hi.map(|v| (v + 3e-7).next_up());
             data.extend([a.0, a.1, a.2, b.0, b.1, b.2].map(f32::to_bits));
             data.extend([0, count as u32]);
             if count == 0 {
@@ -249,8 +253,16 @@ impl Bvh {
             return None;
         }
         let inv = ray.d.map(f32::recip);
+        let finite = inv.finite();
+        let entry = |b: Bounds, end| {
+            if finite {
+                b.entry(ray, inv, end)
+            } else {
+                b.parallel_entry(ray, end)
+            }
+        };
         let mut result = None;
-        let root = self.bounds().entry(ray, inv, end);
+        let root = entry(self.bounds(), end);
         if root >= end {
             return None;
         }
@@ -263,8 +275,8 @@ impl Bvh {
         'walk: loop {
             let Node { first, count, .. } = self.nodes[idx];
             if count == 0 {
-                let a = self.nodes[first].bounds.entry(ray, inv, end);
-                let b = self.nodes[first + 1].bounds.entry(ray, inv, end);
+                let a = entry(self.nodes[first].bounds, end);
+                let b = entry(self.nodes[first + 1].bounds, end);
                 if a < end {
                     idx = first;
                     if b < end {
@@ -301,4 +313,25 @@ impl Bvh {
             return result;
         }
     }
+}
+
+#[test]
+fn subnormal_direction_on_slab_boundary() {
+    let b = Bounds { lo: ZERO, hi: ONE };
+    let ray = Ray {
+        o: Vec3(0., 0.5, -1.),
+        d: Vec3(f32::from_bits(1), 0., 1.),
+        min: 0.,
+        time: 0.,
+    };
+    let tree = Bvh::new(&[b]);
+    assert!(tree.any(ray, 3., |_| true));
+    assert!(!tree.any(
+        Ray {
+            o: Vec3(-1., 0.5, -1.),
+            ..ray
+        },
+        3.,
+        |_| true
+    ));
 }

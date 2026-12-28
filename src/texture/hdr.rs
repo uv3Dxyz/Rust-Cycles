@@ -83,14 +83,15 @@ pub(super) fn radiance(data: &[u8]) -> Result<Image, String> {
 }
 
 fn half(bits: u16) -> f32 {
-    let sign = if bits >> 15 == 0 { 1. } else { -1. };
-    let exponent = (bits >> 10) & 31;
-    let mantissa = (bits & 1023) as f32;
-    sign * match exponent {
-        0 => mantissa * 2f32.powi(-24),
-        31 => 0.,
-        _ => (1. + mantissa / 1024.) * 2f32.powi(exponent as i32 - 15),
-    }
+    let sign = u32::from(bits & 0x8000) << 16;
+    let magnitude = u32::from(bits & 0x7fff);
+    // Keep infinities and NaNs visible to the same validation as FLOAT.
+    let value = match magnitude >> 10 {
+        0 => (magnitude as f32 * (1. / 16_777_216.)).to_bits(),
+        31 => 0x7f80_0000 | ((magnitude & 1023) << 13),
+        _ => (magnitude << 13) + ((127 - 15) << 23),
+    };
+    f32::from_bits(sign | value)
 }
 fn unzip(bytes: &[u8], size: usize) -> Result<Vec<u8>, String> {
     let mut delta = png::inflate(bytes, size)?;
@@ -152,8 +153,8 @@ pub(super) fn exr(data: &[u8]) -> Result<Image, String> {
         return Err("EXR requires RGB channels".into());
     }
     let [x0, y0, x1, y1] = window.ok_or("missing EXR data window")?;
-    let width = (x1 - x0 + 1) as usize;
-    let height = (y1 - y0 + 1) as usize;
+    let width = usize::try_from(x1 - x0 + 1).map_err(|_| "invalid EXR width")?;
+    let height = usize::try_from(y1 - y0 + 1).map_err(|_| "invalid EXR height")?;
     let count = check_size(width, height)?;
     let lines = match compression {
         0 | 2 => 1,
@@ -165,19 +166,30 @@ pub(super) fn exr(data: &[u8]) -> Result<Image, String> {
         .map(|&(_, kind)| if kind == 1 { 2 } else { 4 })
         .sum();
     let offsets = r.take(height.div_ceil(lines) * 8)?;
+    let first_block = data.len() - r.0.len();
+    let row_size = width
+        .checked_mul(bytes_per_pixel)
+        .ok_or("EXR row too large")?;
+    if compression == 0 && row_size > (r.0.len() / height).saturating_sub(8) {
+        return Err("truncated EXR scanlines".into());
+    }
     let mut pixels = vec![(ZERO, 1.); count];
     let mut decoded = vec![false; height];
     for offset in offsets.as_chunks::<8>().0 {
-        let address = u64::from_le_bytes(*offset) as usize;
+        let address = usize::try_from(u64::from_le_bytes(*offset))
+            .map_err(|_| "invalid EXR scanline offset")?;
+        if address < first_block {
+            return Err("EXR scanline points into header".into());
+        }
         let mut block = Reader(data.get(address..).ok_or("invalid EXR scanline offset")?);
         let y = (block.u32()? as i32 as i64 - y0) as usize;
-        if y >= height {
+        if y >= height || !y.is_multiple_of(lines) || decoded[y] {
             return Err("invalid EXR scanline".into());
         }
         let n = block.u32()? as usize;
         let bytes = block.take(n)?;
         let rows = (height - y).min(lines);
-        let expected = rows * width * bytes_per_pixel;
+        let expected = rows.checked_mul(row_size).ok_or("EXR block too large")?;
         let unpacked;
         let mut raw = if n == expected {
             Reader(bytes)
@@ -188,30 +200,51 @@ pub(super) fn exr(data: &[u8]) -> Result<Image, String> {
             return Err("invalid EXR scanline length".into());
         };
         for j in y..y + rows {
-            if decoded[j] {
-                return Err("duplicate EXR scanline".into());
-            }
             decoded[j] = true;
             for &(name, kind) in &channels {
                 if !matches!(name, "R" | "G" | "B" | "A") {
                     raw.take(width * if kind == 1 { 2 } else { 4 })?;
                     continue;
                 }
-                for (p, a) in &mut pixels[j * width..(j + 1) * width] {
-                    let v = match kind {
-                        1 => half(u16::from_le_bytes(raw.take(2)?.try_into().unwrap())),
-                        2 => f32::from_bits(raw.u32()?),
-                        _ => raw.u32()? as f32,
-                    };
-                    let v = if v.is_finite() { v } else { 0. };
+                // Decode a plane in one pass. Keep byte and channel selection
+                // outside the pixel loop, especially for full float reference images.
+                fn plane(dst: &mut [(Vec3, f32)], name: &str, values: impl Iterator<Item = f32>) {
+                    let pairs = dst.iter_mut().zip(values);
                     match name {
-                        "R" => p.0 = v,
-                        "G" => p.1 = v,
-                        "B" => p.2 = v,
-                        "A" => *a = v,
-                        _ => (),
+                        "R" => pairs.for_each(|((p, _), v)| p.0 = v),
+                        "G" => pairs.for_each(|((p, _), v)| p.1 = v),
+                        "B" => pairs.for_each(|((p, _), v)| p.2 = v),
+                        _ => pairs.for_each(|((_, a), v)| *a = v),
                     }
                 }
+                let dst = &mut pixels[j * width..(j + 1) * width];
+                if kind == 1 {
+                    let words = raw.take(width * 2)?.as_chunks::<2>().0;
+                    plane(
+                        dst,
+                        name,
+                        words.iter().map(|&x| half(u16::from_le_bytes(x))),
+                    );
+                } else {
+                    let words = raw.take(width * 4)?.as_chunks::<4>().0;
+                    plane(
+                        dst,
+                        name,
+                        words.iter().map(|&x| {
+                            if kind == 2 {
+                                f32::from_le_bytes(x)
+                            } else {
+                                u32::from_le_bytes(x) as f32
+                            }
+                        }),
+                    );
+                }
+            }
+            if pixels[j * width..(j + 1) * width]
+                .iter()
+                .any(|(c, a)| !c.finite() || !a.is_finite())
+            {
+                return Err("non-finite EXR sample".into());
             }
         }
     }
@@ -237,5 +270,9 @@ mod tests {
         assert_eq!(half(0x3c00), 1.);
         assert_eq!(half(0xc000), -2.);
         assert_eq!(half(1), 2f32.powi(-24));
+        assert_eq!(half(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(half(0x7bff), 65504.);
+        assert!(half(0x7e01).is_nan());
+        assert_eq!(half(0xfc00), f32::NEG_INFINITY);
     }
 }

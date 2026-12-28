@@ -165,8 +165,7 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed, full: bool) -> Vec<
             .objects
             .iter()
             .all(|obj| scene.shaders[obj.shader].emission_only());
-    let mut kernel = Kernel::new();
-    kernel.ray_table = packed.rt.lookup;
+    let kernel = Kernel::for_scene(scene, packed.rt.lookup);
     let k = &kernel;
     let pixel = k.index() + k.param(0);
     let sample_end = k.param(2);
@@ -520,7 +519,7 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed, full: bool) -> Vec<
                                                 value
                                                     .peak()
                                                     .gt(k.f(0.))
-                                                    .and(mat.allows(through))
+                                                    .and(mat.allows(through, l.d))
                                                     .and(l.energy.peak().gt(k.f(0.)))
                                                     .and(l.pdf.gt(k.f(0.))),
                                                 || {
@@ -604,7 +603,7 @@ fn program(scene: &Scene, s: &Settings, packed: &mut Packed, full: bool) -> Vec<
                                         .peak()
                                         .gt(k.f(0.))
                                         .and(beta.get().peak().lt(k.f(1e29)))
-                                        .and(mat.allows(trans)),
+                                        .and(mat.allows(trans, bounce.d)),
                                 );
                                 k.branch(
                                     mat.pass(),
@@ -666,19 +665,18 @@ fn encode(p: &Pixel, r: &mut [u32]) {
     r[28] = p.object;
     r[29] = p.material;
 }
-fn decode(record: &[u32]) -> Pixel {
+fn decode(p: &mut Pixel, record: &[u32]) {
     let f = |i: usize| f32::from_bits(record[i]);
     let v = |i: usize| Vec3(f(i), f(i + 1), f(i + 2));
     if record.len() == 6 {
-        return Pixel {
-            samples: record[0],
-            m2: f(1),
-            color: v(2),
-            alpha: f(5),
-            ..Default::default()
-        };
+        // A combined renderer keeps auxiliary passes at their initial zeros.
+        p.samples = record[0];
+        p.m2 = f(1);
+        p.color = v(2);
+        p.alpha = f(5);
+        return;
     }
-    Pixel {
+    *p = Pixel {
         samples: record[0],
         m2: f(1),
         color: v(2),
@@ -693,7 +691,7 @@ fn decode(record: &[u32]) -> Pixel {
         uv: v(25),
         object: record[28],
         material: record[29],
-    }
+    };
 }
 
 pub(crate) struct Prepared {
@@ -772,23 +770,24 @@ impl Prepared {
                     } else {
                         target
                     };
-                    worker.session.advance(
-                        start,
-                        start + pixels.len() as u32,
-                        current,
-                        until,
-                        4,
-                    )?;
                     let mut valid = true;
-                    worker.session.read(0..len, |words| {
-                        for (p, r) in pixels.iter_mut().zip(words.chunks_exact(stride)) {
-                            *p = decode(r);
-                            valid &= p.samples > 0
-                                && p.samples <= until
-                                && p.color.finite()
-                                && (s.adaptive_threshold > 0. || p.samples == until);
-                        }
-                    })?;
+                    worker.session.advance(
+                        start..start + pixels.len() as u32,
+                        current..until,
+                        4,
+                        len,
+                        |words| {
+                            for (p, r) in pixels.iter_mut().zip(words.chunks_exact(stride)) {
+                                decode(p, r);
+                                valid &= p.samples > 0
+                                    && p.samples <= until
+                                    && p.color.finite()
+                                    && p.alpha.is_finite()
+                                    && p.m2.is_finite()
+                                    && (s.adaptive_threshold > 0. || p.samples == until);
+                            }
+                        },
+                    )?;
                     if !valid {
                         return Err("GPU returned invalid film data".into());
                     }

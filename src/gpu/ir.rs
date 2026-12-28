@@ -38,6 +38,8 @@ fn emit(buf: &mut Vec<u32>, op: Op, words: &[u32]) {
 #[derive(Default)]
 pub struct Kernel {
     pub ray_table: Option<u32>,
+    pub has_spheres: bool,
+    pub has_meshes: bool,
     next: Cell<u32>,
     constants: RefCell<HashMap<(u32, u32), u32>>,
     globals: RefCell<Vec<u32>>,
@@ -54,6 +56,14 @@ pub struct E<'a> {
 pub struct Var<'a>(E<'a>);
 
 impl Kernel {
+    pub fn for_scene(scene: &crate::Scene, ray_table: Option<u32>) -> Self {
+        Self {
+            ray_table,
+            has_spheres: scene.objects.iter().any(|o| o.geometry.mesh.is_none()),
+            has_meshes: scene.objects.iter().any(|o| o.geometry.mesh.is_some()),
+            ..Self::new()
+        }
+    }
     pub fn new() -> Self {
         Self {
             next: Cell::new(40),
@@ -354,6 +364,11 @@ impl<'a> Var<'a> {
     }
 }
 impl<'a> E<'a> {
+    // Scalar constants are interned per kernel. Dynamic addresses never
+    // share an ID with a literal, even if they happen to evaluate to zero.
+    pub fn is_zero_address(self) -> bool {
+        self.ty == UINT && self.id == self.k.u(0).id
+    }
     pub fn var(self) -> Var<'a> {
         let id = self.k.fresh();
         emit(

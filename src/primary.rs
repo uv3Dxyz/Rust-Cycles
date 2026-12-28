@@ -232,16 +232,12 @@ mod tests {
             for y in 0..s.height {
                 for x in 0..s.width {
                     for i in 0..s.samples {
-                        let ray = scene
-                            .camera
-                            .ray(
-                                x,
-                                y,
-                                s.width,
-                                s.height,
-                                &mut Sampler::new(37, y * s.width + x, i),
-                            )
-                            .unwrap();
+                        let ray = scene.camera.rays(s.width, s.height)(
+                            x,
+                            y,
+                            &mut Sampler::new(37, y * s.width + x, i),
+                        )
+                        .unwrap();
                         let result = |h: Hit| (h.id, h.distance, h.surface.uv, h.surface.normal);
                         assert_eq!(
                             bins.intersect(&scene, x, y, ray, scene.camera.far)

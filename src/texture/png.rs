@@ -7,20 +7,28 @@ struct Bits<'a> {
     pos: usize,
 }
 impl Bits<'_> {
+    #[inline]
     fn read(&mut self, n: usize) -> Result<usize, String> {
-        let mut x = 0;
-        for i in 0..n {
-            let b = self
-                .data
-                .get(self.pos / 8)
-                .ok_or("truncated DEFLATE block")?;
-            x |= (((b >> (self.pos % 8)) & 1) as usize) << i;
-            self.pos += 1;
+        debug_assert!(n <= 16);
+        let shift = self.pos % 8;
+        let bytes = &self.data[self.pos / 8..];
+        if bytes.len() < (shift + n).div_ceil(8) {
+            return Err("truncated DEFLATE block".into());
         }
-        Ok(x)
+        let word = match bytes {
+            [a, b, c, ..] => u32::from_le_bytes([*a, *b, *c, 0]),
+            [a, b] => u32::from_le_bytes([*a, *b, 0, 0]),
+            [a] => u32::from(*a),
+            [] => 0,
+        };
+        self.pos += n;
+        Ok((word as usize >> shift) & ((1 << n) - 1))
     }
 }
+const FAST_BITS: usize = 9;
 struct Codes {
+    // Low four bits hold the length. Zero falls back to the full tree.
+    prefix: [u16; 1 << FAST_BITS],
     count: [usize; 16],
     symbols: Vec<usize>,
 }
@@ -42,9 +50,35 @@ impl Codes {
             }
             left -= *n;
         }
-        Ok(Self { count, symbols })
+        let mut prefix = [0; 1 << FAST_BITS];
+        let (mut code, mut offset) = (0usize, 0);
+        for (len, &n) in count.iter().enumerate().take(FAST_BITS + 1).skip(1) {
+            for &symbol in &symbols[offset..offset + n] {
+                let slot = code.reverse_bits() >> (usize::BITS as usize - len);
+                for entry in prefix[slot..].iter_mut().step_by(1 << len) {
+                    *entry = ((symbol << 4) | len) as u16;
+                }
+                code += 1;
+            }
+            code <<= 1;
+            offset += n;
+        }
+        Ok(Self {
+            prefix,
+            count,
+            symbols,
+        })
     }
+    #[inline]
     fn decode(&self, b: &mut Bits) -> Result<usize, String> {
+        if let [lo, hi, ..] = b.data[b.pos / 8..] {
+            let bits = u16::from_le_bytes([lo, hi]) as usize >> (b.pos % 8);
+            let packed = self.prefix[bits & (self.prefix.len() - 1)] as usize;
+            if packed != 0 {
+                b.pos += packed & 15;
+                return Ok(packed >> 4);
+            }
+        }
         let (mut index, mut code) = (0, 0);
         for &n in &self.count[1..] {
             code = code * 2 + b.read(1)?;
@@ -65,6 +99,9 @@ fn tables(b: &mut Bits, mode: usize) -> Result<(Codes, Codes), String> {
         return Ok((Codes::new(&lens)?, Codes::new(&[5; 32])?));
     }
     let lit = 257 + b.read(5)?;
+    if lit > 286 {
+        return Err("reserved DEFLATE literal count".into());
+    }
     let dist = 1 + b.read(5)?;
     let n = 4 + b.read(4)?;
     let mut sizes = [0; 19];
@@ -164,8 +201,18 @@ pub(super) fn inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
                     if out.len() < distance || out.len() + length > expected {
                         return Err("invalid back reference".into());
                     }
-                    for _ in 0..length {
-                        out.push(out[out.len() - distance]);
+                    let start = out.len() - distance;
+                    if distance == 1 {
+                        out.resize(out.len() + length, out[start]);
+                    } else {
+                        // Overlapping runs repeat the prefix we just wrote.
+                        // Each copy doubles the available source length.
+                        let mut remaining = length;
+                        while remaining > 0 {
+                            let n = remaining.min(out.len() - start);
+                            out.extend_from_within(start..start + n);
+                            remaining -= n;
+                        }
                     }
                 }
             }
@@ -340,6 +387,49 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Image, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn huffman_prefix_and_long_codes_at_any_bit_offset() {
+        let lengths = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15];
+        let codes = Codes::new(&lengths).unwrap();
+        for (symbol, &len) in lengths.iter().enumerate() {
+            for start in 0..8 {
+                // This tree assigns successive runs of ones followed by a
+                // zero, with the last leaf made entirely of ones.
+                let bytes = (((1u32 << symbol) - 1) << start).to_le_bytes();
+                let mut bits = Bits {
+                    data: &bytes,
+                    pos: start,
+                };
+                assert_eq!(codes.decode(&mut bits).unwrap(), symbol);
+                assert_eq!(bits.pos, start + len);
+                let short = &bytes[..(start + len - 1) / 8];
+                assert!(
+                    codes
+                        .decode(&mut Bits {
+                            data: short,
+                            pos: start
+                        })
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "blend-compression")]
+    #[test]
+    fn overlapping_back_references_and_dynamic_trees() {
+        use std::io::Write;
+        let mut data = vec![47; 32000];
+        data.extend((0..70000).map(|i| (i % 37) as u8));
+        data.extend((0..50000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8));
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert_eq!(inflate(&compressed, data.len()).unwrap(), data);
+        assert!(inflate(&compressed, data.len() - 1).is_err());
+    }
+
     #[test]
     fn zlib_fixed_and_dynamic_codes() {
         let hello = [

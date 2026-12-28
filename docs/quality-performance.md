@@ -1,6 +1,8 @@
 # Render time at matched reference error
 
-On this workstation Rust Cycles beat the recorded Blender Cycles repeat median in **60 of 60 comparisons** and its first render time in **60 of 60**. All 60 final images met the same three reference-error limits. The ten scenes ran on three devices with two renderer lifetimes. See [measurements and settings](quality-timings.csv).
+The [Rust optimization results](#rust-optimization-results) compare the updated renderer with the build used for the Blender comparison below.
+
+On this workstation Rust Cycles at `7909cf9` beat the recorded Blender Cycles repeat median in **60 of 60 comparisons** and its first render time in **60 of 60**. All 60 final images met the same three reference-error limits. The ten scenes ran on three devices with two renderer lifetimes. See [measurements and settings](quality-timings.csv).
 
 Two choices affect how to use these numbers. The CPU results include adaptive sampling or denoising on four scenes. Both programs kept a process open across scenes, so later jobs could reuse initialized devices. The [fixed-sample CPU control](#fixed-sample-cpu-control) and [independent cold GPU launches](#independent-cold-gpu-launches) show what changes when those conditions differ.
 
@@ -135,6 +137,41 @@ The timer starts with a loaded scene and no selected GPU. In background Blender 
 Device selection alone took 1158.8–1551.6 ms for OptiX and 14.4–31.0 ms for HIP. This matters when comparing to a running application. Subtracting the measured Vulkan loader, instance and enumeration stages from each Rust trial and comparing with Blender's render call after selection gives an estimated **10/10 RTX** and **10/10 Radeon** faster medians. Logical device creation and compilation remain in the Rust time.
 
 An earlier standalone control timed Blender only after `refresh_devices` and device selection, while Rust still paid all startup costs. The same Rust launches won **5/10 RTX** and **10/10 Radeon** medians against that control. Emission, both normal maps, float math and noise were slower on the RTX. The CSV preserves that separate Blender run under `after_refresh_`. The timing boundary and caches can change the outcome substantially. See [startup and reuse](gpu.md#startup-and-reuse) for profiling controls.
+
+## Rust optimization results
+
+The table compares `7909cf9` with the updated renderer on the same workstation. Times are median milliseconds for a reused renderer, including filtering where enabled and writing the EXR. The [fixed CPU settings](fixed-cpu.csv) disable adaptive sampling and filtering. The other columns use the [matched-error settings](quality-timings.csv). Both Rust builds used identical settings and sample counts in each comparison.
+
+Each process ran the ten scenes in order. Each scene had one warm-up excluded from the median and four measured repeats. For each column, the original build ran first, followed by two runs of the updated build, then the original build again. One CPU baseline run was unusually slow, so both CPU columns include a second set in reverse order. The medians include every measured repeat, 16 per CPU entry and eight per GPU entry. Small differences can change between runs.
+
+| Scene | CPU, fixed | CPU, matched | RTX 4090 | Radeon |
+| --- | ---: | ---: | ---: | ---: |
+| `factory` | 63.86 → 48.16 | 64.02 → 47.23 | 8.74 → 6.92 | 39.31 → 34.84 |
+| `checker` | 21.55 → 16.75 | 21.42 → 16.49 | 4.60 → 4.30 | 25.17 → 24.39 |
+| `emission` | 256.00 → 202.62 | 76.61 → 61.68 | 6.05 → 4.89 | 946.54 → 920.94 |
+| `diffuse_normal_map` | 63.06 → 59.25 | 63.90 → 58.44 | 4.85 → 4.07 | 39.70 → 36.20 |
+| `glossy_normal_map` | 354.48 → 296.10 | 147.62 → 120.98 | 6.37 → 5.47 | 662.35 → 668.02 |
+| `float_math` | 28.67 → 20.29 | 28.92 → 20.36 | 4.52 → 4.06 | 18.69 → 18.27 |
+| `brick` | 24.53 → 20.89 | 25.60 → 21.19 | 4.34 → 4.16 | 32.51 → 30.81 |
+| `noise` | 52.78 → 48.36 | 35.32 → 31.40 | 5.81 → 4.97 | 102.56 → 101.21 |
+| `gallery` | 997.03 → 754.25 | 515.82 → 391.67 | 11.55 → 9.74 | 712.97 → 705.87 |
+| `factory-hd` | 253.53 → 187.21 | 250.27 → 181.85 | 30.29 → 24.90 | 145.41 → 127.95 |
+| Geometric mean speedup | 1.24× | 1.26× | 1.16× | 1.05× |
+
+All 40 final EXRs met the recorded Cycles limits for normalized RGB error, relative RGB distance and alpha error. The CPU and RTX outputs were byte-identical to the original build. Four Radeon outputs changed slightly after the ray bounds fix. The largest change in normalized RGB error was under 0.00011 percentage points. The [35-scene import checks](blend-verification.md) reproduced the reported error values on both GPUs.
+
+The updated build was faster than the original in 39 of 40 medians. Radeon glossy normal mapping took 0.9% longer. Against the previously recorded Blender Cycles medians, the matched settings were faster in 30 of 30 comparisons. With the fixed sample counts and no filtering, seven CPU scenes were faster than Blender Cycles. Emission, glossy normal mapping and gallery were still slower. Blender was not retimed for this update.
+
+### Two GPUs in one process
+
+With `--device GPU:ALL --batch 64 -s 64 --width 320 --height 320 --bounces 6 --no-denoise --adaptive 0`, each invocation started a new process and wrote an EXR. The first launch for each build used a new application cache directory. Each subsequent scene also needed its own pipeline. Driver and OS caches remained intact. Each first-launch time is a single measurement and can vary substantially. The last column shows the median of the next three launches. Times are the CLI's reported seconds to save, rounded to hundredths.
+
+| Scene | First launch | Subsequent launches |
+| --- | ---: | ---: |
+| `emission` | 0.77 → 0.42 | 0.40 → 0.22 |
+| `glossy_normal_map` | 0.60 → 0.36 | 0.28 → 0.22 |
+| `factory` | 0.38 → 0.29 | 0.20 → 0.19 |
+| `gallery` | 2.00 → 1.79 | 0.26 → 0.21 |
 
 ## Repeat the measurements
 

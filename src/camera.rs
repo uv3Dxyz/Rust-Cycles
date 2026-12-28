@@ -84,50 +84,60 @@ impl Camera {
         self.focus_distance = (target - eye).length();
         Ok(())
     }
-    pub(crate) fn ray(&self, x: u32, y: u32, w: u32, h: u32, s: &mut Sampler) -> Option<Ray> {
-        let time = s.uniform();
-        let u = (x as f32 + s.jitter.0) / w as f32;
-        let v = (y as f32 + s.jitter.1) / h as f32;
-        let k = w.min(h) as f32;
-        let px = (2. * (u + self.shift_x) - 1.) * w as f32 / k;
-        let py = (1. - 2. * (v - self.shift_y)) * h as f32 / k;
-        let focal = (self.fov * 0.5).tan();
-        let mut o = ZERO;
-        let mut d = match self.projection {
-            Projection::Perspective => Vec3(px * focal, py * focal, 1.),
-            Projection::Orthographic => {
-                o = Vec3(px, py, 0.) * (self.ortho_scale * 0.5);
-                Z
-            }
-            Projection::Equirectangular => {
-                let (s, c) = ((u - 0.5) * TAU).sin_cos();
-                let (a, b) = ((0.5 - v) * PI).sin_cos();
-                Vec3(s * b, a, c * b)
-            }
-            Projection::Fisheye => {
-                let r = px.hypot(py);
-                if r > 1. {
-                    return None;
-                }
-                polar(r.mul_add(self.fov * 0.5, 0.).cos(), py.atan2(px))
-            }
+    pub(crate) fn rays(
+        &self,
+        w: u32,
+        h: u32,
+    ) -> impl Fn(u32, u32, &mut Sampler) -> Option<Ray> + '_ {
+        let focal = if matches!(self.projection, Projection::Perspective) {
+            (self.fov * 0.5).tan()
+        } else {
+            0.
         };
-        if self.aperture > 0.
-            && matches!(
-                self.projection,
-                Projection::Perspective | Projection::Orthographic
-            )
-        {
-            let (a, b) = s.disk();
-            let offset = Vec3(a, b, 0.) * self.aperture;
-            o += offset;
-            d = d * self.focus_distance - offset;
+        let k = w.min(h) as f32;
+        move |x, y, s| {
+            let time = s.uniform();
+            let u = (x as f32 + s.jitter.0) / w as f32;
+            let v = (y as f32 + s.jitter.1) / h as f32;
+            let px = (2. * (u + self.shift_x) - 1.) * w as f32 / k;
+            let py = (1. - 2. * (v - self.shift_y)) * h as f32 / k;
+            let mut o = ZERO;
+            let mut d = match self.projection {
+                Projection::Perspective => Vec3(px * focal, py * focal, 1.),
+                Projection::Orthographic => {
+                    o = Vec3(px, py, 0.) * (self.ortho_scale * 0.5);
+                    Z
+                }
+                Projection::Equirectangular => {
+                    let (s, c) = ((u - 0.5) * TAU).sin_cos();
+                    let (a, b) = ((0.5 - v) * PI).sin_cos();
+                    Vec3(s * b, a, c * b)
+                }
+                Projection::Fisheye => {
+                    let r = px.hypot(py);
+                    if r > 1. {
+                        return None;
+                    }
+                    polar(r.mul_add(self.fov * 0.5, 0.).cos(), py.atan2(px))
+                }
+            };
+            if self.aperture > 0.
+                && matches!(
+                    self.projection,
+                    Projection::Perspective | Projection::Orthographic
+                )
+            {
+                let (a, b) = s.disk();
+                let offset = Vec3(a, b, 0.) * self.aperture;
+                o += offset;
+                d = d * self.focus_distance - offset;
+            }
+            Some(Ray {
+                o: self.transform.point(o) + self.motion * time,
+                d: self.transform.vector(d).unit(),
+                time,
+                min: self.near,
+            })
         }
-        Some(Ray {
-            o: self.transform.point(o) + self.motion * time,
-            d: self.transform.vector(d).unit(),
-            time,
-            min: self.near,
-        })
     }
 }

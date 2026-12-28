@@ -58,9 +58,15 @@ impl<'a> Bsdf<'a> {
     pub fn pass(&self) -> E<'a> {
         self.kind.eq(self.n.k.u(PASS))
     }
-    pub fn allows(&self, through: E<'a>) -> E<'a> {
+    pub fn allows(&self, through: E<'a>, wi: E<'a>) -> E<'a> {
         let transmit = self.kind.eq(self.n.k.u(TRANSLUCENT)).or(self.pass());
-        self.glass().or(through.select(transmit, transmit.not()))
+        // Glass has both lobes. A perturbed normal must agree with the
+        // geometric normal about which side the sampled ray enters.
+        let below = self.n.dot(wi).lt(self.n.k.f(0.));
+        self.glass().select(
+            through.select(below, below.not()),
+            through.select(transmit, transmit.not()),
+        )
     }
     pub fn continuous(&self) -> E<'a> {
         self.cosine_sampled()

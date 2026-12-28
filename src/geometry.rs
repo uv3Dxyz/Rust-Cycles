@@ -80,6 +80,7 @@ impl Triangle {
             space: None,
         }
     }
+    #[inline]
     pub(crate) fn hit(&self, ray: Ray, end: f32) -> Option<(f32, (f32, f32))> {
         let [a, b, c] = self.v;
         let e = b.position - a.position;
@@ -245,7 +246,7 @@ impl Geometry {
             mesh: Some(Mesh {
                 // Cap the worst-case cost of scanning vertices. Small
                 // meshes are already cheap to traverse directly.
-                support: if (32..=2048).contains(&tris.len()) {
+                support: if (8..=2048).contains(&tris.len()) {
                     vec![OnceLock::new(); tris.len()]
                 } else {
                     vec![]

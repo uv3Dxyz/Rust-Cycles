@@ -13,7 +13,7 @@ fn unit(x: u32) -> f32 {
 // Mirror the tail of each Sobol coordinate for the second half of the
 // unit interval. The leading four bits are unchanged. Lower bits balance
 // in every 16-sample block, reducing jitter of smooth texture gradients.
-fn folded(x: u32) -> u32 {
+const fn folded(x: u32) -> u32 {
     x ^ (0u32.wrapping_sub(x >> 31) >> 4)
 }
 
@@ -34,12 +34,26 @@ pub(crate) const SOBOL_STAGES: [(u32, u32); 5] = [
     (8, 0x00ff00ff),
     (16, 0xffff),
 ];
-fn sobol_y(mut x: u32) -> u32 {
-    for (shift, mask) in SOBOL_STAGES {
+const fn sobol_y(mut x: u32) -> u32 {
+    let mut i = 0;
+    while i < SOBOL_STAGES.len() {
+        let (shift, mask) = SOBOL_STAGES[i];
         x ^= (x >> shift) & mask;
+        i += 1;
     }
     x.reverse_bits()
 }
+// Jitter before per-pixel shifts depends only on the sample number.
+// Most paths stay within this small table, including interactive previews.
+static JITTER: [(u32, u32); 1024] = {
+    let mut entries = [(0, 0); 1024];
+    let mut i = 0;
+    while i < entries.len() {
+        entries[i] = (folded((i as u32).reverse_bits()), folded(sobol_y(i as u32)));
+        i += 1;
+    }
+    entries
+};
 // Additional Sobol dimensions for light choice, light position, closure
 // choice and scattering. Share the direction numbers with device code.
 pub(crate) const SHIFTS: [u32; 6] = [
@@ -99,14 +113,15 @@ impl PixelSampler {
     #[inline]
     pub fn sample(&self, sample: u32) -> Sampler {
         let key = self.key;
+        let (x, y) = JITTER
+            .get(sample as usize)
+            .copied()
+            .unwrap_or_else(|| (folded(sample.reverse_bits()), folded(sobol_y(sample))));
         Sampler {
             key,
             index: sample,
             state: scramble(key ^ sample.wrapping_mul(0x9e3779b9)),
-            jitter: (
-                unit(folded(sample.reverse_bits()) ^ key),
-                unit(folded(sobol_y(sample)) ^ self.rotation),
-            ),
+            jitter: (unit(x ^ key), unit(y ^ self.rotation)),
         }
     }
 }
@@ -156,11 +171,18 @@ pub(crate) struct Distribution {
 }
 impl Distribution {
     pub fn push(&mut self, w: f32) {
+        // Even finite input radiances can overflow after conversion to
+        // flux. An infinite CDF would let partition_point return len().
+        let weight = if w == f32::INFINITY {
+            f32::MAX
+        } else {
+            w.max(0.)
+        };
         self.cdf
-            .push(self.cdf.last().copied().unwrap_or(0.) + w.max(0.) as f64);
+            .push(self.cdf.last().copied().unwrap_or(0.) + f64::from(weight));
     }
     pub fn total(&self) -> f32 {
-        self.cdf.last().copied().unwrap_or(0.) as f32
+        (self.cdf.last().copied().unwrap_or(0.) as f32).min(f32::MAX)
     }
     pub fn pick(&self, u: f32) -> usize {
         let v = u as f64 * self.cdf[self.cdf.len() - 1];
@@ -175,6 +197,15 @@ impl Distribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overflowing_flux_keeps_the_distribution_finite() {
+        let mut weights = Distribution::default();
+        weights.push(f32::INFINITY);
+        weights.push(f32::MAX);
+        assert!(weights.total().is_finite());
+        assert_eq!(weights.pick(0.75), 1);
+        assert_eq!(weights.probability(0), 0.5);
+    }
     #[test]
     fn digital_shifts_preserve_power_of_two_strata() {
         let p = PixelSampler::new(109, 367);

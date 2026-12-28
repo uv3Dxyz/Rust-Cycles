@@ -110,8 +110,9 @@ pub(crate) fn filter(film: &Film, index: usize) -> Result<Vec<Vec3>, String> {
             }
             session.upload_scene(&guides)?;
             session.upload_film(&colors)?;
-            session.dispatch(0, count as u32, &[1, 2, 4])?;
-            session.read(3 * count..6 * count, |words| colors.copy_from_slice(words))?;
+            session.dispatch(count as u32, &[1, 2, 4], 3 * count..6 * count, |words| {
+                colors.copy_from_slice(words)
+            })?;
             for j in y..(y + step_y).min(height) {
                 for i in x..(x + step_x).min(width) {
                     let t = 3 * ((j - top) * w + i - left);

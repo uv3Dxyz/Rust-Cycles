@@ -13,17 +13,34 @@ pub(crate) fn parallel_chunks<T: Send>(
     max_chunk: usize,
     task: impl Fn(usize, &mut [T]) + Sync,
 ) {
+    parallel_aligned(values, threads, max_chunk, 1, 128, task)
+}
+
+/// Keep row boundaries intact for image encoders, sharing the same
+/// worker scheduling and thread creation fallback as the tracer.
+pub(crate) fn parallel_aligned<T: Send>(
+    values: &mut [T],
+    threads: usize,
+    max_chunk: usize,
+    alignment: usize,
+    min_work: usize,
+    task: impl Fn(usize, &mut [T]) + Sync,
+) {
     let desired = if threads == 0 {
         thread::available_parallelism().map_or(1, usize::from)
     } else {
         threads
     };
-    let workers = desired.min(values.len().div_ceil(128));
+    let workers = desired.min(values.len().div_ceil(min_work.max(alignment)));
     if workers < 2 {
         task(0, values);
         return;
     }
-    let size = values.len().div_ceil(workers * 12).clamp(64, max_chunk);
+    let size = values
+        .len()
+        .div_ceil(workers * 12)
+        .clamp(64, max_chunk)
+        .next_multiple_of(alignment);
     let queue = Mutex::new(values.chunks_mut(size).enumerate());
     let work = || loop {
         let item = queue.lock().unwrap().next();
@@ -444,6 +461,7 @@ impl<'a> Renderer<'a> {
                     .all(|o| !o.one_sided && scene.shaders[o.shader].coordinate_emission())
         });
         let (width, height) = (settings.width, settings.height);
+        let rays = scene.camera.rays(width, height);
         let mut film = Film {
             width,
             height,
@@ -483,13 +501,7 @@ impl<'a> Renderer<'a> {
                     let sampler = crate::sampling::PixelSampler::new(settings.seed, id);
                     if let Some((cache, sky)) = unlit {
                         while p.samples < end && !p.converged(settings) {
-                            let ray = scene.camera.ray(
-                                x,
-                                y,
-                                width,
-                                height,
-                                &mut sampler.sample(p.samples),
-                            );
+                            let ray = rays(x, y, &mut sampler.sample(p.samples));
                             let (c, a) = ray.map_or((ZERO, 0.), |r| {
                                 cache.emission(scene, x, y, r).map_or(sky, |c| (c, 1.))
                             });
@@ -498,18 +510,19 @@ impl<'a> Renderer<'a> {
                         continue;
                     }
                     while p.samples < end && !p.converged(settings) {
-                        p.push(
+                        let mut rng = sampler.sample(p.samples);
+                        let sample = rays(x, y, &mut rng).map_or_else(Sample::default, |ray| {
                             trace(
                                 scene,
                                 settings,
-                                x,
-                                y,
-                                sampler.sample(p.samples),
+                                (x, y),
+                                ray,
+                                rng,
                                 &mut material,
                                 primary.as_ref(),
-                            ),
-                            full,
-                        );
+                            )
+                        });
+                        p.push(sample, full);
                     }
                 }
             });

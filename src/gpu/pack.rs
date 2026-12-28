@@ -75,13 +75,17 @@ impl Packed {
         let mut geometry = vec![];
         for (i, obj) in scene.objects.iter().enumerate() {
             let key = Arc::as_ptr(&obj.geometry);
-            let (root, first) = *meshes.entry(key).or_insert_with(|| {
+            let accelerated = hardware
+                && obj.motion == ZERO
+                && rt.instances.len() < 0x00ff_ffff
+                && (rt_meshes.contains_key(&key) || rt_meshes.len() < 128);
+            let record = meshes.entry(key).or_insert_with(|| {
                 let Some(mesh) = &obj.geometry.mesh else {
                     return (0, 0);
                 };
-                let mut triangles = Vec::with_capacity(mesh.tris.len());
+                let first = data.len() as u32;
+                data.reserve(mesh.tris.len() * TRIANGLE_WORDS as usize);
                 for t in &mesh.tris {
-                    triangles.push(data.len() as u32);
                     let [a, b, c] = t.v;
                     for v in [
                         a.position,
@@ -100,16 +104,24 @@ impl Packed {
                         vector(&mut data, v);
                     }
                 }
-                (mesh.tree.pack(&mut data, &triangles), triangles[0])
+                (0, first)
             });
-            if hardware
-                && obj.motion == ZERO
+            // Hardware hits index the triangle array directly. Only stage
+            // a software tree if some instance needs fallback traversal or
+            // the volume stack needs to intersect this particular object.
+            if record.0 == 0
+                && (!accelerated || scene.shader(i).has_medium())
                 && let Some(mesh) = &obj.geometry.mesh
-                && rt.instances.len() < 0x00ff_ffff
-                && (rt_meshes.contains_key(&key) || rt_meshes.len() < 128)
             {
+                let triangles: Vec<_> = (0..mesh.tris.len() as u32)
+                    .map(|t| record.1 + t * TRIANGLE_WORDS)
+                    .collect();
+                record.0 = mesh.tree.pack(&mut data, &triangles);
+            }
+            let (root, first) = *record;
+            if accelerated && let Some(mesh) = &obj.geometry.mesh {
                 let index = *rt_meshes.entry(key).or_insert_with(|| {
-                    let mut vertices = vec![];
+                    let mut vertices = Vec::with_capacity(mesh.tris.len() * 9);
                     for t in &mesh.tris {
                         for v in t.v {
                             vector(&mut vertices, v.position);
@@ -298,4 +310,26 @@ impl Packed {
             geometry,
         })
     }
+}
+
+#[test]
+fn shared_mesh_builds_a_software_tree_only_when_needed() {
+    let mesh = crate::Geometry::quad([ZERO, X, X + Y, Y]).unwrap();
+    let mut scene = crate::SceneBuilder::default();
+    for motion in [ZERO, Z, Z] {
+        scene
+            .instance(mesh.clone(), Transform::default(), 0, motion)
+            .unwrap();
+    }
+    let scene = scene.build();
+    let packed = Packed::new(&scene, true).unwrap();
+    assert_eq!(packed.rt.instances.len(), 1);
+    let root = |i: usize| packed.data[packed.geometry[i].0 as usize + 16];
+    assert_eq!(root(0), 0);
+    assert_ne!(root(1), 0);
+    assert_eq!(root(1), root(2));
+    assert_eq!(packed.geometry[0].1, packed.geometry[1].1);
+    let software = Packed::new(&scene, false).unwrap();
+    assert!(software.rt.instances.is_empty());
+    assert_ne!(software.data[software.geometry[0].0 as usize + 16], 0);
 }

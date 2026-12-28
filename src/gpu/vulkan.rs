@@ -134,6 +134,7 @@ struct Buffer {
     cached: bool,
 }
 pub(super) struct Session {
+    pub discrete: bool,
     _instance: Arc<Instance>,
     physical: vk::PhysicalDevice,
     ray_enabled: bool,
@@ -329,6 +330,7 @@ impl Session {
             };
             let limits = instance.api.get_physical_device_properties(physical).limits;
             Self {
+                discrete: adapter.discrete,
                 queue: device.get_device_queue(family, 0),
                 family,
                 device,
@@ -363,7 +365,8 @@ impl Session {
             }
         }
         session.mapped(0, |words| words.copy_from_slice(scene))?;
-        session.mapped(1, |words| words.fill(0))?;
+        // The render kernel resets its accumulators on the first dispatch,
+        // the denoiser uploads its source and baking clears each tile.
         unsafe {
             let d = &session.device;
             session.commands = d
@@ -654,12 +657,16 @@ impl Session {
     /// single progressive batch of millions of samples.
     pub fn advance(
         &mut self,
-        start: u32,
-        end: u32,
-        mut n: u32,
-        target: u32,
+        pixels: std::ops::Range<u32>,
+        samples: std::ops::Range<u32>,
         step: u32,
+        words: usize,
+        read: impl FnOnce(&[u32]),
     ) -> Result<()> {
+        let (mut n, target) = (samples.start, samples.end);
+        if n >= target || step == 0 {
+            return Err("invalid sample interval".into());
+        }
         while n < target {
             let reset = n == 0;
             let mut steps = [0; 4];
@@ -669,14 +676,35 @@ impl Session {
                 steps[used] = n;
                 used += 1;
             }
-            self.dispatch_steps(start, end, &steps[..used], reset)?;
+            let range = (n == target).then_some(0..words);
+            self.dispatch_steps(pixels.start, pixels.end, &steps[..used], reset, range)?;
         }
-        Ok(())
+        self.read(0..words, read)
     }
-    pub fn dispatch(&mut self, start: u32, end: u32, steps: &[u32]) -> Result<()> {
-        self.dispatch_steps(start, end, steps, false)
+    pub fn dispatch(
+        &mut self,
+        count: u32,
+        steps: &[u32],
+        range: std::ops::Range<usize>,
+        read: impl FnOnce(&[u32]),
+    ) -> Result<()> {
+        self.dispatch_steps(0, count, steps, false, Some(range.clone()))?;
+        self.read(range, read)
     }
-    fn dispatch_steps(&mut self, start: u32, end: u32, steps: &[u32], reset: bool) -> Result<()> {
+    fn dispatch_steps(
+        &mut self,
+        start: u32,
+        end: u32,
+        steps: &[u32],
+        reset: bool,
+        range: Option<std::ops::Range<usize>>,
+    ) -> Result<()> {
+        if range
+            .as_ref()
+            .is_some_and(|r| r.is_empty() || r.end as u64 > self.buffers[1].size / 4)
+        {
+            return Err("invalid film readback range".into());
+        }
         // SAFETY: each invocation owns a distinct pixel. A barrier makes
         // shader writes available to the next dispatch or readback.
         self.submit(|s, cmd| unsafe {
@@ -709,36 +737,35 @@ impl Session {
                     &push,
                 );
                 d.cmd_dispatch(cmd, (end - start).div_ceil(64), 1, 1);
+                // Intermediate sample batches only feed another dispatch.
+                // Make the last write visible to the actual readback path.
+                let mut stages = vk::PipelineStageFlags::COMPUTE_SHADER;
+                let mut access = vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE;
+                if range.is_some() && i + 1 == steps.len() {
+                    if s.readback.is_some() {
+                        stages |= vk::PipelineStageFlags::TRANSFER;
+                        access |= vk::AccessFlags::TRANSFER_READ;
+                    } else {
+                        stages |= vk::PipelineStageFlags::HOST;
+                        access |= vk::AccessFlags::HOST_READ;
+                    }
+                }
                 let barrier = vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(
-                        vk::AccessFlags::HOST_READ
-                            | vk::AccessFlags::TRANSFER_READ
-                            | vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::SHADER_WRITE,
-                    );
+                    .dst_access_mask(access);
                 d.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST
-                        | vk::PipelineStageFlags::COMPUTE_SHADER
-                        | vk::PipelineStageFlags::TRANSFER,
+                    stages,
                     vk::DependencyFlags::empty(),
                     &[barrier],
                     &[],
                     &[],
                 );
             }
-        })
-    }
-    pub fn read(&mut self, range: std::ops::Range<usize>, f: impl FnOnce(&[u32])) -> Result<()> {
-        if range.is_empty() || range.end as u64 > self.buffers[1].size / 4 {
-            return Err("invalid film readback range".into());
-        }
-        if let Some(index) = self.readback {
-            // SAFETY: disjoint equal-sized transfer buffers. The compute
-            // barrier precedes the copy and submit waits before mapping.
-            self.submit(|s, cmd| unsafe {
+            // Copy after the last shader barrier, in the same submission.
+            // The buffers are disjoint, equally sized and the range was checked above.
+            if let (Some(index), Some(range)) = (s.readback, range) {
                 let src = &s.buffers[1];
                 let dst = &s.buffers[index];
                 s.device.cmd_copy_buffer(
@@ -762,8 +789,10 @@ impl Session {
                     &[],
                     &[],
                 );
-            })?;
-        }
+            }
+        })
+    }
+    fn read(&mut self, range: std::ops::Range<usize>, f: impl FnOnce(&[u32])) -> Result<()> {
         self.mapped(self.readback.unwrap_or(1), |words| f(&words[range]))
     }
     pub fn write_film(&mut self, f: impl FnOnce(&mut [u32])) -> Result<()> {

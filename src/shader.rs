@@ -259,8 +259,12 @@ impl Value {
         }
         Arc::new(self)
     }
+    #[inline]
     fn scalar(&self, c: &Context) -> f32 {
-        self.eval(c).luminance()
+        match self {
+            Self::Constant(v) => v.luminance(),
+            _ => self.eval(c).luminance(),
+        }
     }
     fn eval(&self, c: &Context) -> Vec3 {
         let h = c.surface;
@@ -482,8 +486,10 @@ impl Node {
         if w <= 0. {
             return;
         }
-        let (axis, aspect) = if let Some((strength, rotation)) = self.anisotropy() {
-            let a = strength.scalar(c).clamp(-1., 1.);
+        let (axis, aspect) = if let Some((strength, rotation)) = self.anisotropy()
+            && let a = strength.scalar(c).clamp(-1., 1.)
+            && a != 0.
+        {
             let aspect = (1. - 0.9 * a.abs()).sqrt();
             let n = out.n;
             let mut t = (c.surface.tangent - n * n.dot(c.surface.tangent)).unit();
@@ -613,7 +619,12 @@ impl Node {
                 ..
             } => {
                 let alpha = alpha.scalar(c).clamp(0., 1.);
-                out.add(Kind::Transparent, ONE * (w * (1. - alpha)));
+                if alpha < 1. {
+                    out.add(Kind::Transparent, ONE * (w * (1. - alpha)));
+                    if alpha == 0. {
+                        return;
+                    }
+                }
                 let w = w * alpha;
                 let base = base.eval(c).max(ZERO);
                 let metal = metal.scalar(c).clamp(0., 1.);
@@ -623,7 +634,10 @@ impl Node {
                     (((ior - 1.) / (ior + 1.)).powi(2) * 2. * specular.scalar(c)).clamp(0., 1.);
                 let coat = coat.scalar(c).clamp(0., 1.);
                 let m = micro(rough, Distribution::Ggx);
-                out.emission += emission.eval(c) * (w * strength.scalar(c));
+                let energy = w * strength.scalar(c);
+                if energy != 0. {
+                    out.emission += emission.eval(c) * energy;
+                }
                 out.albedo += base * w;
                 if let Some(s) = sheen {
                     let tint = s.color.eval(c) * (s.weight.scalar(c).clamp(0., 1.) * w);
@@ -634,17 +648,21 @@ impl Node {
                         tint,
                     );
                 }
-                let index = coat_ior.scalar(c).max(1.);
-                let coat_f0 = ((index - 1.) / (index + 1.)).powi(2);
-                out.add(
-                    Kind::Glossy {
-                        micro: micro(coat_roughness, Distribution::Ggx),
-                        f0: Some(ONE * coat_f0),
-                        dielectric_eta: Some(1. / index),
-                    },
-                    coat_tint.eval(c) * (coat * w),
-                );
-                let w = w * (1. - coat * coat_f0);
+                let w = if coat > 0. {
+                    let index = coat_ior.scalar(c).max(1.);
+                    let coat_f0 = ((index - 1.) / (index + 1.)).powi(2);
+                    out.add(
+                        Kind::Glossy {
+                            micro: micro(coat_roughness, Distribution::Ggx),
+                            f0: Some(ONE * coat_f0),
+                            dielectric_eta: Some(1. / index),
+                        },
+                        coat_tint.eval(c) * (coat * w),
+                    );
+                    w * (1. - coat * coat_f0)
+                } else {
+                    w
+                };
                 let opaque = (1. - metal) * (1. - trans);
                 let [falloff, scale, darkening, integral] =
                     ggx::lookup(m.alpha.sqrt(), c.surface.normal.dot(c.wo), f0);
@@ -682,10 +700,12 @@ impl Node {
                         ONE * ((dielectric + metal) * w),
                     );
                 }
-                out.add(
-                    glass(ior, m, false),
-                    base.min(ONE) * ((1. - metal) * trans * w),
-                );
+                if trans > 0. && metal < 1. {
+                    out.add(
+                        glass(ior, m, false),
+                        base.min(ONE) * ((1. - metal) * trans * w),
+                    );
+                }
             }
         }
     }

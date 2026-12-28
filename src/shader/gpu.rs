@@ -787,18 +787,23 @@ impl Compiler<'_> {
                 multi_ggx,
                 ..
             } => {
-                let alpha = get(alpha).lum().clamp(0., 1.);
-                add(PASS, white * (w * (one - alpha)), zero, white, one, ggx);
-                let w = w * alpha;
+                let w = if matches!(**alpha, Value::Constant(v) if v == ONE) {
+                    w
+                } else {
+                    let alpha = get(alpha).lum().clamp(0., 1.);
+                    add(PASS, white * (w * (one - alpha)), zero, white, one, ggx);
+                    w * alpha
+                };
                 let base = shared.unwrap_or_else(|| get(base)).max(black);
                 let metal = get(metal).lum().clamp(0., 1.);
                 let trans = get(transmission).lum().clamp(0., 1.);
                 let ior = get(ior).lum().max(k.f(0.001));
                 let f0 = (((ior - one) / (ior + one)).sq() * k.f(2.) * get(specular).lum())
                     .clamp(0., 1.);
-                let coat = get(coat).lum().clamp(0., 1.);
                 let rough = get(rough).lum().clamp(0., 1.).sq();
-                m.emission = m.emission + get(emission) * (w * get(strength).lum());
+                if node.emissive() {
+                    m.emission = m.emission + get(emission) * (w * get(strength).lum());
+                }
                 m.albedo = m.albedo + base * w;
                 if let Some(s) = sheen {
                     let tint = get(&s.color) * (get(&s.weight).lum().clamp(0., 1.) * w);
@@ -811,17 +816,22 @@ impl Compiler<'_> {
                         ggx,
                     );
                 }
-                let index = get(coat_ior).lum().max(one);
-                let coat_f0 = ((index - one) / (index + one)).sq();
-                add(
-                    SCHLICK,
-                    get(coat_tint) * (coat * w),
-                    get(coat_roughness).lum().clamp(0., 1.).sq(),
-                    coat_f0.splat(),
-                    index,
-                    ggx,
-                );
-                let w = w * (one - coat * coat_f0);
+                let w = if matches!(**coat,Value::Constant(v) if v==ZERO) {
+                    w
+                } else {
+                    let coat = get(coat).lum().clamp(0., 1.);
+                    let index = get(coat_ior).lum().max(one);
+                    let coat_f0 = ((index - one) / (index + one)).sq();
+                    add(
+                        SCHLICK,
+                        get(coat_tint) * (coat * w),
+                        get(coat_roughness).lum().clamp(0., 1.).sq(),
+                        coat_f0.splat(),
+                        index,
+                        ggx,
+                    );
+                    w * (one - coat * coat_f0)
+                };
                 let opaque = (one - metal) * (one - trans);
                 let [falloff, scale, darkening, integral] =
                     super::ggx::device(table.unwrap(), rough.sqrt(), c.hit.n.dot(c.wo), f0);
@@ -856,14 +866,16 @@ impl Compiler<'_> {
                         .select(ior.lt(one).select(eta, one / eta), one),
                     ggx,
                 );
-                add(
-                    GLASS,
-                    base.min(white) * ((one - metal) * trans * w),
-                    rough,
-                    white,
-                    ior,
-                    ggx,
-                );
+                if !matches!(**transmission,Value::Constant(v) if v==ZERO) {
+                    add(
+                        GLASS,
+                        base.min(white) * ((one - metal) * trans * w),
+                        rough,
+                        white,
+                        ior,
+                        ggx,
+                    );
+                }
             }
         }
     }

@@ -1,5 +1,38 @@
 use rust_cycles::*;
 
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn parallel_rays_on_a_mesh_bound() {
+    let (mut scene, mut s) = parse_scene(
+        r#"<cycles>
+          <camera type="orthographic" ortho_scale="1e-9" width="3" height="3"/>
+          <integrator samples="4"/>
+          <shader name="m"><emission color=".5 .2 1"/></shader>
+          <mesh shader="m" P="-1 -1 3 -1 1 3 1 1 3 1 -1 3" verts="0 1 2 3" nverts="4"/>
+        </cycles>"#,
+        ".",
+    )
+    .unwrap();
+    s.hardware_ray_tracing = false;
+    for x in [-1., 1., 1.001] {
+        scene.camera.transform.t = Vec3(x, 0., 0.);
+        s.device = Device::Cpu;
+        let cpu = render(&scene, &s).unwrap();
+        let expected = if x <= 1. { Vec3(0.5, 0.2, 1.) } else { ZERO };
+        assert_eq!(cpu.pixels()[4].color, expected);
+        for i in 0..adapters().unwrap().len() {
+            s.device = Device::Gpu(i);
+            let gpu = render(&scene, &s).unwrap();
+            assert!(
+                gpu.pixels()
+                    .iter()
+                    .all(|p| (p.color - expected).length() < 1e-5)
+            );
+        }
+    }
+}
+
 fn nested_from_camera(device: Device) {
     // At the camera, the inner medium should win until z=1. From there
     // through z=4 the outer medium absorbs red. File order is irrelevant.

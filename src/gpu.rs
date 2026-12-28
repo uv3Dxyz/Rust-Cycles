@@ -83,9 +83,9 @@ mod tests {
                     &Default::default(),
                 )
                 .unwrap();
-            session.dispatch(0, 101, &[47]).unwrap();
+            assert!(session.dispatch(101, &[47], 0..405, |_| {}).is_err());
             session
-                .read(0..404, |words| {
+                .dispatch(101, &[47], 0..404, |words| {
                     for i in 0..101 {
                         assert_eq!(f32::from_bits(words[4 * i + 1]), 2. * i as f32);
                         assert_eq!(words[4 * i + 3], 47);

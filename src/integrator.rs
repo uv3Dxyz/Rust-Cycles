@@ -176,19 +176,13 @@ impl Vertex<'_> {
 pub(crate) fn trace(
     scene: &Scene,
     settings: &Settings,
-    x: u32,
-    y: u32,
+    pixel: (u32, u32),
+    mut ray: Ray,
     mut s: Sampler,
     mat: &mut Closure,
     primary: Option<&crate::primary::Primary>,
 ) -> Sample {
     let mut result = Sample::default();
-    let Some(mut ray) = scene
-        .camera
-        .ray(x, y, settings.width, settings.height, &mut s)
-    else {
-        return result;
-    };
     let mut throughput = ONE;
     let has_media = !scene.volumes.is_empty() || scene.world.has_medium();
     let mut media = if has_media {
@@ -213,7 +207,7 @@ pub(crate) fn trace(
             && transparent == 0
             && let Some(cache) = primary
         {
-            cache.intersect(scene, x, y, ray, end)
+            cache.intersect(scene, pixel.0, pixel.1, ray, end)
         } else {
             scene.intersect_except(ray, end, depth == 0, skip)
         };
@@ -319,7 +313,11 @@ pub(crate) fn trace(
                     settings,
                 );
             }
-            let bounce = if let Some(exposure) = &scene.exposed_sky
+            let bounce = if depth == settings.max_bounces && mat.transparent == ZERO {
+                // Emission and primary guides still contribute at the
+                // limit. Only transparent events may continue past it.
+                None
+            } else if let Some(exposure) = &scene.exposed_sky
                 && front
                 && depth == 0
                 && exposure.faces[hit.id][hit.face]

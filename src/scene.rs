@@ -342,21 +342,21 @@ impl Environment {
     }
     fn new(world: &Shader) -> Self {
         let mut cdf = Distribution::default();
-        let constant = world.constant_emission();
-        if constant == Some(ZERO) {
+        if let Some(color) = world.constant_emission() {
+            // Both backends sample uniform directions directly. Keep just
+            // their total selection weight, without building 8,192 equal bins.
+            cdf.push(color.luminance() * 4. * PI);
             return Self { cdf, uniform: true };
         }
         for j in 0..H {
             for i in 0..W {
-                let radiance = constant.unwrap_or_else(|| {
-                    world.background(Self::direction(i as f32 + 0.5, j as f32 + 0.5), 1)
-                });
+                let radiance = world.background(Self::direction(i as f32 + 0.5, j as f32 + 0.5), 1);
                 cdf.push(radiance.luminance() * 4. * PI / (W * H) as f32);
             }
         }
         Self {
             cdf,
-            uniform: constant.is_some(),
+            uniform: false,
         }
     }
     fn pdf(&self, d: Vec3) -> f32 {
@@ -380,10 +380,12 @@ impl Environment {
 impl Scene {
     #[cfg(feature = "vulkan")]
     pub(crate) fn sky_probability(&self, i: usize) -> f32 {
-        if self.env_id.is_some() {
-            self.env.cdf.probability(i)
-        } else {
+        if self.env_id.is_none() {
             0.
+        } else if self.env.uniform {
+            1. / (W * H) as f32
+        } else {
+            self.env.cdf.probability(i)
         }
     }
     pub fn object_count(&self) -> usize {
@@ -469,8 +471,15 @@ impl Scene {
             return None;
         }
         let primary = depth == 0 && !self.transparent_shadows;
-        let index = self.weights.pick(s.direct(primary, 0));
-        let prob = self.weights.probability(index);
+        // Consume the same dimension even with a single lamp, including
+        // when later bounces use the stateful random stream.
+        let pick = s.direct(primary, 0);
+        let (index, prob) = if self.emitters.len() == 1 {
+            (0, 1.)
+        } else {
+            let index = self.weights.pick(pick);
+            (index, self.weights.probability(index))
+        };
         let (wi, distance, radiance, pdf, delta) = match self.emitters[index] {
             Emitter::World => {
                 let d = self.env.sample(s);

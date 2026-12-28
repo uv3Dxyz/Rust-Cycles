@@ -43,14 +43,35 @@ pub fn offset<'a>(p: E<'a>, n: E<'a>, d: E<'a>) -> E<'a> {
 
 // Traversal advances to the first child or follows the precomputed escape
 // address. The same loop works at the instance and triangle levels.
-fn traverse<'a>(root: E<'a>, ray: Ray<'a>, end: Var<'a>, mut leaf: impl FnMut(E<'a>)) {
+fn traverse<'a>(
+    root: E<'a>,
+    ray: Ray<'a>,
+    end: Var<'a>,
+    first_hit: bool,
+    mut leaf: impl FnMut(E<'a>),
+) {
+    // In a scene fully covered by hardware ray queries there is no
+    // software tree. Do not emit either traversal loop into the shader.
+    if root.is_zero_address() {
+        return;
+    }
     let k = root.k;
     let node = root.var();
     let stop = root.word(6);
-    let safe = |v: E<'a>| v.abs().lt(k.f(1e-25)).select(k.f(1e-25), v);
+    // Bvh::pack widens bounds to cover the substitute direction, including
+    // parallel rays exactly on the high face of a slab.
+    let safe = |v: E<'a>| v.abs().lt(k.f(1e-37)).select(k.f(1e-37), v);
     let inv = k.f(1.) / k.xyz(safe(ray.d.x()), safe(ray.d.y()), safe(ray.d.z()));
+    // Shadow rays set the distance to -1 when any primitive is hit.
+    let pending = |more: E<'a>| {
+        if first_hit {
+            more.and(end.get().ge(k.f(0.)))
+        } else {
+            more
+        }
+    };
     k.repeat(
-        || node.get().lt(stop),
+        || pending(node.get().lt(stop)),
         || {
             let addr = node.get();
             let a = (addr.vec(0) - ray.p) * inv;
@@ -65,7 +86,7 @@ fn traverse<'a>(root: E<'a>, ray: Ray<'a>, end: Var<'a>, mut leaf: impl FnMut(E<
             let i = first.var();
             let limit = pass.select(first + count, first);
             k.repeat(
-                || i.get().lt(limit),
+                || pending(i.get().lt(limit)),
                 || {
                     leaf(i.get().word(0));
                     i.add(k.u(1));
@@ -88,7 +109,7 @@ pub fn gather<'a>((root, radius): (u32, f32), obj: E<'a>, p: E<'a>, n: E<'a>) ->
         min: k.f(0.),
     };
     let id = obj.word(20);
-    traverse(k.u(root), ray, k.f(0.).var(), |photon| {
+    traverse(k.u(root), ray, k.f(0.).var(), false, |photon| {
         let diff = p - photon.vec(1);
         let d2 = diff.dot(diff);
         k.when(
@@ -146,61 +167,63 @@ fn closest<'a>(
             let p = transform(o, ray.p - o.vec(12) * ray.time) + o.vec(9);
             let d = transform(o, ray.d);
             let mesh = o.word(16);
-            k.branch(
-                mesh.eq(k.u(0)),
-                || {
-                    let a = d.dot(d);
-                    let center = -p.dot(d) / a;
-                    let near = p + d * center;
-                    let disc = k.f(1.) - near.dot(near);
-                    let delta = (disc.max(k.f(0.)) / a).sqrt();
-                    let dist = (center - delta)
-                        .gt(ray.min)
-                        .select(center - delta, center + delta);
-                    k.when(
-                        disc.ge(k.f(0.)).and(dist.gt(ray.min)).and(dist.lt(t.get())),
-                        || {
-                            t.set(if first { k.f(-1.) } else { dist });
-                            obj.set(o);
-                            tri.set(k.u(0));
-                        },
-                    );
-                },
-                || {
-                    traverse(mesh, Ray { p, d, ..ray }, t, |face| {
-                        let (e, f) = (face.vec(3), face.vec(6));
-                        let h = d.cross(f);
-                        let det = e.dot(h);
-                        let s = p - face.vec(0);
-                        let x = s.dot(h) / det;
-                        let q = s.cross(e);
-                        let y = d.dot(q) / det;
-                        let dist = f.dot(q) / det;
-                        let valid = x
-                            .ge(k.f(0.))
-                            .and(y.ge(k.f(0.)))
-                            .and((x + y).le(k.f(1.)))
-                            .and(det.abs().gt(k.f(0.)))
-                            .and(dist.gt(ray.min))
-                            .and(dist.lt(t.get()));
-                        k.when(valid, || {
-                            t.set(if first { k.f(-1.) } else { dist });
-                            obj.set(o);
-                            tri.set(face);
-                            u.set(x);
-                            v.set(y);
-                        });
+            let sphere = || {
+                let a = d.dot(d);
+                let center = -p.dot(d) / a;
+                let near = p + d * center;
+                let disc = k.f(1.) - near.dot(near);
+                let delta = (disc.max(k.f(0.)) / a).sqrt();
+                let dist = (center - delta)
+                    .gt(ray.min)
+                    .select(center - delta, center + delta);
+                k.when(
+                    disc.ge(k.f(0.)).and(dist.gt(ray.min)).and(dist.lt(t.get())),
+                    || {
+                        t.set(if first { k.f(-1.) } else { dist });
+                        obj.set(o);
+                        tri.set(k.u(0));
+                    },
+                );
+            };
+            let triangles = || {
+                traverse(mesh, Ray { p, d, ..ray }, t, first, |face| {
+                    let (e, f) = (face.vec(3), face.vec(6));
+                    let h = d.cross(f);
+                    let det = e.dot(h);
+                    let s = p - face.vec(0);
+                    let x = s.dot(h) / det;
+                    let q = s.cross(e);
+                    let y = d.dot(q) / det;
+                    let dist = f.dot(q) / det;
+                    let valid = x
+                        .ge(k.f(0.))
+                        .and(y.ge(k.f(0.)))
+                        .and((x + y).le(k.f(1.)))
+                        .and(det.abs().gt(k.f(0.)))
+                        .and(dist.gt(ray.min))
+                        .and(dist.lt(t.get()));
+                    k.when(valid, || {
+                        t.set(if first { k.f(-1.) } else { dist });
+                        obj.set(o);
+                        tri.set(face);
+                        u.set(x);
+                        v.set(y);
                     });
-                },
-            );
+                });
+            };
+            if !k.has_spheres {
+                triangles();
+            } else if !k.has_meshes {
+                sphere();
+            } else {
+                k.branch(mesh.eq(k.u(0)), sphere, triangles);
+            }
         });
     };
     if single {
         visit(root);
-    } else if first {
-        k.when(obj.get().eq(k.u(0)), || traverse(root, ray, t, visit));
     } else {
-        traverse(root, ray, t, visit);
+        traverse(root, ray, t, first, visit);
     }
     Intersection {
         t: t.get(),
@@ -216,7 +239,13 @@ impl<'a> Intersection<'a> {
         let k = t.k;
         let p = ray.p + ray.d * t;
         let local = transform(obj, p - obj.vec(12) * ray.time) + obj.vec(9);
-        let sphere = tri.eq(k.u(0));
+        let sphere = if !k.has_spheres {
+            k.u(0).eq(k.u(1))
+        } else if !k.has_meshes {
+            k.u(0).eq(k.u(0))
+        } else {
+            tri.eq(k.u(0))
+        };
         // Barycentrics keep a planar coordinate exactly constant. Reconstructing
         // it from t alone can randomly cross a checker boundary at zero.
         let local = sphere.select(local, tri.vec(0) + tri.vec(3) * u + tri.vec(6) * v);

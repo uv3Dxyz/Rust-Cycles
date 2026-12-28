@@ -116,8 +116,36 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
+// Slice eight bytes at a time so the CPU can overlap independent table
+// lookups. Each successive table advances a byte's contribution by one zero.
+static CRC_SLICES: [[u32; 256]; 8] = {
+    let mut t = [CRC_TABLE; 8];
+    let mut n = 1;
+    while n < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let v = t[n - 1][i];
+            t[n][i] = (v >> 8) ^ CRC_TABLE[(v as u8) as usize];
+            i += 1;
+        }
+        n += 1;
+    }
+    t
+};
 fn crc_update(mut state: u32, bytes: &[u8]) -> u32 {
-    for &b in bytes {
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for &[a, b, c, d, e, f, g, h] in blocks {
+        let [a, b, c, d] = (state ^ u32::from_le_bytes([a, b, c, d])).to_le_bytes();
+        state = CRC_SLICES[7][a as usize]
+            ^ CRC_SLICES[6][b as usize]
+            ^ CRC_SLICES[5][c as usize]
+            ^ CRC_SLICES[4][d as usize]
+            ^ CRC_SLICES[3][e as usize]
+            ^ CRC_SLICES[2][f as usize]
+            ^ CRC_SLICES[1][g as usize]
+            ^ CRC_SLICES[0][h as usize];
+    }
+    for &b in tail {
         state = (state >> 8) ^ CRC_TABLE[(state as u8 ^ b) as usize];
     }
     state
@@ -128,7 +156,10 @@ pub(crate) fn crc(bytes: &[u8]) -> u32 {
 }
 
 pub(crate) fn adler(data: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
+    adler_update(1, data)
+}
+fn adler_update(state: u32, data: &[u8]) -> u32 {
+    let (mut a, mut b) = (state & 65535, state >> 16);
     for chunk in data.chunks(5552) {
         for &v in chunk {
             a += v as u32;
@@ -176,7 +207,7 @@ impl Film {
         let gain = exposure.exp2();
         let mut w = BufWriter::with_capacity(256 * 1024, File::create(path)?);
         match ext.as_str() {
-            "png" => self.png(&mut w, pass, view, gain)?,
+            "png" => self.png(&mut w, pass, view, gain, 8 * 1024 * 1024)?,
             "exr" => self.exr(&mut w, pass)?,
             "ppm" => {
                 writeln!(w, "P6\n{} {}\n255", self.width, self.height)?;
@@ -199,7 +230,14 @@ impl Film {
         w.flush()
     }
 
-    fn png(&self, w: &mut impl Write, pass: Pass, view: View, gain: f32) -> io::Result<()> {
+    fn png(
+        &self,
+        w: &mut impl Write,
+        pass: Pass,
+        view: View,
+        gain: f32,
+        strip_bytes: usize,
+    ) -> io::Result<()> {
         w.write_all(b"\x89PNG\r\n\x1a\n")?;
         let mut hdr = self.width.to_be_bytes().to_vec();
         hdr.extend(self.height.to_be_bytes());
@@ -207,18 +245,14 @@ impl Film {
         chunk(w, b"IHDR", &hdr)?;
         let width = self.width as usize;
         let stride = 4 * width + 1;
-        let mut pixels = vec![0; stride * self.height as usize];
-        for (row, src) in pixels
-            .chunks_exact_mut(stride)
-            .zip(self.pixels.chunks_exact(width))
-        {
-            for (rgba, p) in row[1..].as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                *rgba = pass.display(p, view, gain);
-            }
-        }
-        // Stream stored DEFLATE blocks and checksum them in place. No second
-        // frame-sized buffer for the zlib stream or the PNG chunk.
-        let len = 6 + pixels.len() + 5 * pixels.len().div_ceil(65535);
+        // Encode whole scanlines in bounded strips, even for long renders.
+        // A stored DEFLATE block may end between any two bytes.
+        let height = self.height as usize;
+        let rows = height.min((strip_bytes / stride).max(1));
+        let mut pixels = vec![0; stride * rows];
+        let blocks = (height / rows) * pixels.len().div_ceil(65535)
+            + ((height % rows) * stride).div_ceil(65535);
+        let len = 6 + stride * height + 5 * blocks;
         let len = u32::try_from(len).map_err(|_| io::Error::other("PNG too large"))?;
         w.write_all(&len.to_be_bytes())?;
         let mut state = !0;
@@ -228,13 +262,35 @@ impl Film {
         };
         emit(b"IDAT")?;
         emit(&[0x78, 0x01])?;
-        let mut blocks = pixels.chunks(65535).peekable();
-        while let Some(block) = blocks.next() {
-            let [lo, hi] = (block.len() as u16).to_le_bytes();
-            emit(&[u8::from(blocks.peek().is_none()), lo, hi, !lo, !hi])?;
-            emit(block)?;
+        let mut sum = 1;
+        for (index, src) in self.pixels.chunks(width * rows).enumerate() {
+            let count = src.len() / width;
+            let strip = &mut pixels[..stride * count];
+            crate::film::parallel_aligned(
+                strip,
+                0,
+                256 * 1024,
+                stride,
+                256 * 1024,
+                |start, dst| {
+                    let src = &src[(start / stride) * width..];
+                    for (row, values) in dst.chunks_exact_mut(stride).zip(src.chunks_exact(width)) {
+                        for (rgba, p) in row[1..].as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                            *rgba = pass.display(p, view, gain);
+                        }
+                    }
+                },
+            );
+            sum = adler_update(sum, strip);
+            let last = index * rows + count == height;
+            let mut blocks = strip.chunks(65535).peekable();
+            while let Some(block) = blocks.next() {
+                let [lo, hi] = (block.len() as u16).to_le_bytes();
+                emit(&[u8::from(last && blocks.peek().is_none()), lo, hi, !lo, !hi])?;
+                emit(block)?;
+            }
         }
-        emit(&adler(&pixels).to_be_bytes())?;
+        emit(&sum.to_be_bytes())?;
         w.write_all(&(!state).to_be_bytes())?;
         chunk(w, b"IEND", &[])
     }
@@ -310,6 +366,28 @@ impl Film {
         for y in 0..self.height {
             w.write_all(&(start + y as u64 * (size + 8) as u64).to_le_bytes())?;
         }
+        // The common RGBA layout sorts to A, B, G, R. Gather all four
+        // planes while each film pixel is hot and write one complete row.
+        // Very wide rows use the bounded channel encoder below.
+        let width = self.width as usize;
+        if pass == Pass::Combined && width <= 65536 {
+            let mut line = vec![[0u8; 4]; 2 + width * 4];
+            line[1] = size.to_le_bytes();
+            for (y, row) in self.pixels.chunks_exact(width).enumerate() {
+                line[0] = (y as u32).to_le_bytes();
+                let (alpha, rest) = line[2..].split_at_mut(width);
+                let (blue, rest) = rest.split_at_mut(width);
+                let (green, red) = rest.split_at_mut(width);
+                for (i, p) in row.iter().enumerate() {
+                    alpha[i] = p.alpha.to_le_bytes();
+                    blue[i] = p.color.2.to_le_bytes();
+                    green[i] = p.color.1.to_le_bytes();
+                    red[i] = p.color.0.to_le_bytes();
+                }
+                w.write_all(line.as_flattened())?;
+            }
+            return Ok(());
+        }
         // EXR stores one plane per channel per scanline. Select the pass
         // once per plane and fill a bounded buffer of little-endian floats.
         fn encode(bytes: &mut [[u8; 4]], row: &[Pixel], sample: impl Fn(&Pixel) -> f32) {
@@ -348,5 +426,59 @@ impl Film {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn combined_exr_channels_survive_both_scanline_paths() {
+        for width in [7, 65536, 65537] {
+            let film = Film {
+                width,
+                height: 2,
+                pixels: (0..width * 2)
+                    .map(|i| Pixel {
+                        color: Vec3(i as f32, -0.5, 3.25),
+                        alpha: (i % 5) as f32 * 0.25,
+                        ..Default::default()
+                    })
+                    .collect(),
+            };
+            let mut bytes = vec![];
+            film.exr(&mut bytes, Pass::Combined).unwrap();
+            let decoded = crate::Image::decode(&bytes, true).unwrap();
+            assert_eq!(decoded.pixels.len(), film.pixels.len());
+            for (&pixel, src) in decoded.pixels.iter().zip(&film.pixels) {
+                assert_eq!(pixel, (src.color, src.alpha));
+            }
+        }
+    }
+
+    #[test]
+    fn png_checksums_and_strip_boundaries() {
+        assert_eq!(crc(b"123456789"), 0xcbf43926);
+        let film = Film {
+            width: 321,
+            height: 241,
+            pixels: (0..321 * 241)
+                .map(|i| Pixel {
+                    color: Vec3((i % 256) as f32 / 255., (i / 321) as f32 / 255., 1.),
+                    alpha: 1.,
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        for budget in [1, 67500, 512 * 1024] {
+            let mut data = Vec::new();
+            film.png(&mut data, Pass::Combined, View::Linear, 1., budget)
+                .unwrap();
+            let img = crate::Image::decode(&data, true).unwrap();
+            for ((c, a), p) in img.pixels.iter().zip(&film.pixels) {
+                assert!((*c - p.color).length() < 1e-6);
+                assert_eq!(*a, 1.);
+            }
+        }
     }
 }

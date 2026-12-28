@@ -387,6 +387,9 @@ impl Closure {
         let (mut value, mut pdf) = (ZERO, 0.);
         // A perturbed shading normal cannot turn reflection into transmission.
         let through = self.ng.dot(wi) < 0.;
+        if through != (self.n.dot(wi) < 0.) {
+            return (ZERO, 0.);
+        }
         if self.len == 1 {
             let l = &self.lobes[0];
             if !l.kind.allows(through) {
@@ -473,7 +476,7 @@ impl Closure {
                         return None;
                     }
                     let wi = (h * (eta * cos - t.sqrt()) - wo * eta).unit();
-                    if wi.dot(n) >= 0. {
+                    if wi.dot(n) >= 0. || wi.dot(self.ng) >= 0. {
                         return None;
                     }
                     if micro.alpha < 0.001 {
@@ -483,7 +486,7 @@ impl Closure {
                 } else {
                     let wi = (h * (2. * cos) - wo).unit();
                     let ni = wi.dot(n);
-                    if ni <= 0. || (matches!(l.kind, Kind::Glossy { .. }) && self.ng.dot(wi) < 0.) {
+                    if ni <= 0. || self.ng.dot(wi) < 0. {
                         return None;
                     }
                     if micro.alpha < 0.001 {
@@ -538,6 +541,34 @@ impl Closure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glass_reflection_cannot_cross_the_geometric_surface() {
+        let n = Vec3(3f32.sqrt() * 0.5, 0., 0.5);
+        let mut mat = Closure::new(n);
+        for alpha in [0., 0.2] {
+            mat.reset(n, Z);
+            mat.add(
+                Kind::Glass {
+                    micro: Microfacet {
+                        alpha,
+                        model: Distribution::Ggx,
+                        axis: X,
+                        aspect: 1.,
+                    },
+                    eta: 1.5,
+                    refraction_only: false,
+                },
+                ONE,
+            );
+            // From inside glass, a 60-degree incidence causes total
+            // internal reflection. Its mirror ray points below the mesh.
+            if alpha == 0. {
+                assert!(mat.sample(Z, &mut Sampler::new(0, 0, 0)).is_none());
+            }
+            assert_eq!(mat.eval(Z, n - Z), (ZERO, 0.));
+        }
+    }
+
     #[test]
     fn single_lobe_weights_match_evaluation() {
         let mut rng = Sampler::new(0, 41, 0);

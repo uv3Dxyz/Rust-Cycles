@@ -10,6 +10,35 @@ fn fixtures(name: &str) -> PathBuf {
     path
 }
 #[test]
+fn exr_rejects_nonfinite_color_and_alpha() {
+    let path = fixtures("invalid-exr").join("color.exr");
+    let (scene, settings) = parse_scene(
+        "<cycles><camera width='1' height='1'/><background color='1'/></cycles>",
+        ".",
+    )
+    .unwrap();
+    render(&scene, &settings)
+        .unwrap()
+        .save(&path, Pass::Combined, View::Linear, 0.)
+        .unwrap();
+    let data = fs::read(&path).unwrap();
+    let start = data.len() - 16;
+    for channel in 0..4 {
+        let mut bytes = data.clone();
+        let p = start + channel * 4;
+        bytes[p..p + 4].copy_from_slice(
+            &[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN][channel].to_le_bytes(),
+        );
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            Image::read(&path, true)
+                .err()
+                .unwrap()
+                .contains("non-finite")
+        );
+    }
+}
+#[test]
 fn layered_exr_has_named_passes_and_linear_hdr_color() {
     let dir = fixtures("layers");
     let (scene, mut s) = load("scenes/room.xml").unwrap();
